@@ -376,10 +376,9 @@ fn cadence_wave_target_haircut_scaled(
         .ok_or(PricingError::MathOverflow)?
         / eased_denominator;
 
-    let target_haircut = eased_utilization
-        .checked_mul(wave_y_scaled)
-        .ok_or(PricingError::MathOverflow)?
-        / CADENCE_WAVE_DIVISOR as u128;
+    // Saturates like the on-chain program; the result is capped at 100% below.
+    let target_haircut =
+        eased_utilization.saturating_mul(wave_y_scaled) / CADENCE_WAVE_DIVISOR as u128;
 
     Ok(target_haircut.min(HARD_WALL_SCALE))
 }
@@ -1554,6 +1553,116 @@ mod tests {
         assert_eq!(
             calculate_liquidity_cap(1_000, 1, 1, 9, 6),
             Err(PricingError::InsufficientLiquidity),
+        );
+    }
+
+    // --- 0.2.0: zero utilization, u128 volumes, hard_wall building blocks ---
+
+    #[test]
+    fn dust_sell_with_zero_exponent_gets_the_peg_haircut() {
+        // Utilization 3 / 1e13 rounds to zero; utilization^0 = 1, so the full 10% applies.
+        let state = DampeningState {
+            max_haircut_bps: 1_000,
+            exponent_scaled: 0,
+            cadence_threshold: 1,
+            ..default_state()
+        };
+        let liquidity = 10_000_000_000_000;
+        let out = apply_hard_wall_liquidity_factor_at_time(3, liquidity, liquidity, &state, 1_000);
+        assert_eq!(out, Ok(2)); // floor(3 × 0.9)
+
+        // With any non-zero exponent, zero utilization means no haircut.
+        let state = DampeningState {
+            exponent_scaled: 10_000,
+            ..state
+        };
+        let out = apply_hard_wall_liquidity_factor_at_time(3, liquidity, liquidity, &state, 1_000);
+        assert_eq!(out, Ok(3));
+    }
+
+    #[test]
+    fn dust_sell_still_rejects_an_invalid_exponent() {
+        let state = DampeningState {
+            max_haircut_bps: 1_000,
+            exponent_scaled: 1_500, // not a multiple of the step
+            cadence_threshold: 1,
+            ..default_state()
+        };
+        let liquidity = 10_000_000_000_000;
+        assert_eq!(
+            apply_hard_wall_liquidity_factor_at_time(3, liquidity, liquidity, &state, 1_000),
+            Err(PricingError::InvalidCurveExponent)
+        );
+    }
+
+    #[test]
+    fn effective_volume_decays_a_u128_net_without_overflow() {
+        // Half-way through the epoch after the stored one, half of the net remains.
+        let huge = u128::MAX / 2;
+        assert_eq!(effective_volume(100, 100, 250, 0, huge, 0), Ok(huge / 2));
+        // Above u64::MAX inside the stored epoch: previous decays, current is added.
+        let big = u64::MAX as u128 * 4;
+        assert_eq!(
+            effective_volume(100, 100, 150, big, big, 7),
+            Ok(big / 2 + big + 7)
+        );
+        // The final sum can still overflow, as an error.
+        assert_eq!(
+            effective_volume(100, 100, 100, 0, u128::MAX, 1),
+            Err(PricingError::MathOverflow)
+        );
+    }
+
+    #[test]
+    fn effective_volume_phases_match_fixed_boundaries() {
+        // No stored epoch, clock before it, and two or more epochs later: incoming only.
+        assert_eq!(effective_volume(0, 100, 500, 9, 9, 3), Ok(3));
+        assert_eq!(effective_volume(600, 100, 500, 9, 9, 3), Ok(3));
+        assert_eq!(effective_volume(100, 100, 300, 9, 9, 3), Ok(3));
+        // Last second of the epoch after the stored one: 1% of the net is left.
+        assert_eq!(effective_volume(100, 100, 299, 0, 100, 20), Ok(21));
+        assert_eq!(
+            effective_volume(100, 0, 150, 0, 0, 0),
+            Err(PricingError::InvalidEpochDuration)
+        );
+    }
+
+    #[test]
+    fn hard_wall_building_blocks() {
+        use crate::hard_wall;
+
+        assert_eq!(
+            hard_wall::wall_position(0, 1, 10_000),
+            Err(PricingError::ZeroLiquidity)
+        );
+        assert_eq!(hard_wall::wall_position(1_000, 0, 10_000), Ok(1_000));
+        // W = L / (1 + V / L) with V = L halves the wall; it never goes below 1.
+        assert_eq!(hard_wall::wall_position(1_000, 1_000, 10_000), Ok(500));
+        assert_eq!(hard_wall::wall_position(1, u64::MAX as u128, 10_000), Ok(1));
+        assert_eq!(
+            hard_wall::wall_position(1, u128::MAX, 10_000),
+            Err(PricingError::MathOverflow)
+        );
+
+        // Zero utilization: peg haircut only for a zero exponent.
+        let peg = hard_wall::HARD_WALL_SCALE / 10;
+        assert_eq!(hard_wall::curve_haircut_scaled(0, 1_000, 0), Ok(peg));
+        assert_eq!(hard_wall::curve_haircut_scaled(0, 1_000, 10_000), Ok(0));
+        assert_eq!(
+            hard_wall::curve_haircut_scaled(hard_wall::HARD_WALL_SCALE, 1_000, 25_000),
+            Ok(peg)
+        );
+
+        assert_eq!(hard_wall::cadence_haircut_scaled(0, 10_000), Ok(0));
+        // Full utilization and a full wave: wave / (scale × 3) of 100%.
+        assert_eq!(
+            hard_wall::cadence_haircut_scaled(hard_wall::HARD_WALL_SCALE, 10_000),
+            Ok(hard_wall::HARD_WALL_SCALE / 3)
+        );
+        // An absurd wave saturates to 100% instead of failing.
+        assert_eq!(
+            hard_wall::cadence_haircut_scaled(hard_wall::HARD_WALL_SCALE, u128::MAX),
+            Ok(hard_wall::HARD_WALL_SCALE)
         );
     }
 }

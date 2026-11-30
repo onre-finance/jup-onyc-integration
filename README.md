@@ -92,7 +92,8 @@ itself calls.
 | `sell` | Sell-side amount calculation with liquidity dampening and hard wall mechanics |
 | `pricing` | Vector selection, step price calculation, daily-compounded price growth, fee math |
 | `types` | `PriceVector`, `DampeningState`, `LiquidityParams` |
-| `hard_wall_math` | Dynamic wall position, redemption haircut, Q40 fixed-point exponentiation |
+| `hard_wall` | Public hard-wall building blocks: effective volume with fixed epoch boundaries, wall position, curve and cadence haircuts |
+| `hard_wall_math` (private) | Dynamic wall position, redemption haircut, Q40 fixed-point exponentiation |
 | `constants` | `APR_SCALE`, `PRICE_DECIMALS`, `MAX_VECTORS`, `MAX_BASIS_POINTS`, `SECONDS_IN_DAY` |
 | `error` | `PricingError` enum |
 
