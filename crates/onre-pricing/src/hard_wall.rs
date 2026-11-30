@@ -10,8 +10,17 @@ use core::num::NonZeroU64;
 /// Fixed-point scale of utilizations and haircuts: `1e12` = 100%.
 pub use crate::hard_wall_math::HARD_WALL_SCALE;
 
-/// Directional pressure that prices a trade. See the epoch rules on the function
-/// this forwards to: fixed epoch boundaries, linear decay of the previous net.
+/// Directional pressure that prices a trade: the decayed previous-epoch net, plus the
+/// current net while the stored epoch is still running, plus the incoming trade.
+///
+/// Epoch boundaries are fixed multiples of `epoch_duration` from `epoch_start`:
+/// - inside the stored epoch, `prev_net` decays linearly from the epoch start;
+/// - in the epoch after it, `current_net` is the previous net and decays from that
+///   scheduled boundary, whether or not a trade has rolled the stored state yet;
+/// - before `epoch_start`, with no stored epoch (`epoch_start == 0`), or after two or
+///   more epochs, only the incoming trade counts.
+///
+/// Errors on a zero `epoch_duration` and on overflow of the sum.
 pub fn effective_volume(
     epoch_start: u64,
     epoch_duration: u64,
@@ -45,7 +54,10 @@ pub fn wall_position(
 }
 
 /// Curve haircut `peg_haircut × utilization^exponent`, scaled by [`HARD_WALL_SCALE`].
-/// Saturates far above full utilization.
+///
+/// A zero utilization gives the peg haircut for a zero exponent and none otherwise.
+/// Far above full utilization the result saturates to `u128::MAX`; treat any value
+/// of [`HARD_WALL_SCALE`] or more as a 100% haircut.
 pub fn curve_haircut_scaled(
     utilization_scaled: u128,
     curve_peg_haircut_bps: u16,
@@ -59,7 +71,7 @@ pub fn curve_haircut_scaled(
 }
 
 /// Cadence-wave target haircut for a utilization and a wave amplitude, scaled by
-/// [`HARD_WALL_SCALE`] and capped at 100%.
+/// [`HARD_WALL_SCALE`] and capped at 100% for any amplitude. Zero utilization gives 0.
 pub fn cadence_haircut_scaled(
     utilization_scaled: u128,
     wave_y_scaled: u128,
