@@ -233,25 +233,61 @@ fn dynamic_wall_liquidity_at_time(
     Ok(wall_position.min(liquidity_cap))
 }
 
-fn preview_effective_sell_volume(
+/// Sell pressure that prices a legacy Prop AMM sell (`open_swap_sell`): the decayed
+/// previous-epoch net, plus the current net, plus the incoming sell.
+///
+/// Legacy epochs are anchored to trades: the stored epoch restarts at the timestamp
+/// of the first trade after it ended. Until that trade, in the epoch after the
+/// stored one, the stored net counts in full and does not decay. The modular Prop
+/// AMM uses fixed boundaries instead; see [`crate::hard_wall::effective_volume`].
+pub fn preview_effective_sell_volume(
     dampening: &DampeningState,
     incoming_sell_value: u64,
     time: u64,
 ) -> Result<u64, PricingError> {
-    effective_volume(
-        dampening.epoch_start,
-        dampening.epoch_duration_seconds,
-        time,
-        dampening.prev_net_sell_volume as u128,
-        dampening.sell_volume.saturating_sub(dampening.buy_volume) as u128,
-        incoming_sell_value as u128,
-    )?
-    .try_into()
-    .map_err(|_| PricingError::MathOverflow)
+    let epoch_duration = dampening.epoch_duration_seconds;
+    if epoch_duration == 0 {
+        return Err(PricingError::InvalidEpochDuration);
+    };
+
+    let elapsed = time.saturating_sub(dampening.epoch_start);
+
+    if time < dampening.epoch_start
+        || dampening.epoch_start == 0
+        || elapsed >= epoch_duration.saturating_mul(2)
+    {
+        return Ok(incoming_sell_value);
+    }
+
+    let current_net = dampening.sell_volume.saturating_sub(dampening.buy_volume);
+
+    let (prev_net, curr_net, remaining) = if elapsed < epoch_duration {
+        let remaining = epoch_duration - elapsed;
+
+        (dampening.prev_net_sell_volume, current_net, remaining)
+    } else {
+        let remaining = epoch_duration;
+
+        (current_net, 0, remaining)
+    };
+
+    // Safe: u64 × positive-i64 < 2^127 < u128::MAX;
+    let decayed_prev: u64 = (prev_net as u128 * remaining as u128 / epoch_duration as u128)
+        .try_into()
+        .map_err(|_| PricingError::MathOverflow)?;
+
+    let effective = decayed_prev
+        .checked_add(curr_net)
+        .ok_or(PricingError::MathOverflow)?
+        .checked_add(incoming_sell_value)
+        .ok_or(PricingError::MathOverflow)?;
+
+    Ok(effective)
 }
 
-/// Directional pressure that prices a trade: the decayed previous-epoch net, plus the
-/// current net while the stored epoch is still running, plus the incoming trade.
+/// Directional pressure that prices a modular Prop AMM trade: the decayed
+/// previous-epoch net, plus the current net while the stored epoch is still running,
+/// plus the incoming trade.
 ///
 /// Epoch boundaries are fixed multiples of `epoch_duration` from `epoch_start`:
 /// - inside the stored epoch, `prev_net` decays linearly from the epoch start;
@@ -952,26 +988,21 @@ mod tests {
     // --- second epoch (elapsed in [epoch_duration, 2×epoch_duration)) ---
 
     #[test]
-    fn second_epoch_current_net_becomes_prev_and_decays_from_the_boundary() {
+    fn second_epoch_current_net_becomes_prev_with_no_decay() {
         let state = DampeningState {
             sell_volume: 800,
             buy_volume: 300,
             ..default_state()
         };
 
-        // At the boundary (elapsed=100): current_net=500 becomes prev_net at full weight
+        // current_net=500 becomes prev_net, remaining=epoch_duration -> no decay
         // effective = 500 + 0 + 200 = 700
         let out = preview_effective_sell_volume(&state, 200, 1_100).unwrap();
         assert_eq!(out, 700);
 
-        // elapsed=150 (mid-second-epoch): remaining=50 -> decayed = 500*50/100 = 250
-        // effective = 250 + 0 + 200 = 450
+        // elapsed=150 (mid-second-epoch): remaining is always epoch_duration, so same result
         let out = preview_effective_sell_volume(&state, 200, 1_150).unwrap();
-        assert_eq!(out, 450);
-
-        // elapsed=199 (end of second epoch): remaining=1 -> decayed = 500*1/100 = 5
-        let out = preview_effective_sell_volume(&state, 200, 1_199).unwrap();
-        assert_eq!(out, 205);
+        assert_eq!(out, 700);
     }
 
     #[test]
@@ -1664,5 +1695,25 @@ mod tests {
             hard_wall::cadence_haircut_scaled(hard_wall::HARD_WALL_SCALE, u128::MAX),
             Ok(hard_wall::HARD_WALL_SCALE)
         );
+    }
+
+    #[test]
+    fn legacy_and_modular_epochs_differ_only_after_the_stored_epoch_ended() {
+        let state = DampeningState {
+            sell_volume: 100,
+            prev_net_sell_volume: 40,
+            ..default_state() // epoch_start 1_000, duration 100
+        };
+        let modular = |time| effective_volume(1_000, 100, time, 40, 100, 20).unwrap();
+        let legacy = |time| preview_effective_sell_volume(&state, 20, time).unwrap() as u128;
+
+        // Inside the stored epoch and once it has expired, the two agree.
+        for time in [1_000, 1_050, 1_099, 1_200, 5_000] {
+            assert_eq!(legacy(time), modular(time), "time {time}");
+        }
+        // In the epoch after it, legacy keeps the stored net in full; modular decays it.
+        assert_eq!((legacy(1_100), modular(1_100)), (120, 120));
+        assert_eq!((legacy(1_150), modular(1_150)), (120, 70));
+        assert_eq!((legacy(1_199), modular(1_199)), (120, 21));
     }
 }
