@@ -37,18 +37,21 @@ const LOG2_HARD_WALL_SCALE_Q: i128 = 43_829_982_801_540;
 // W = L / (1 + s * V / L)
 pub(crate) fn dynamic_wall_position(
     actual_liquidity: NonZeroU64,
-    effective_sell_volume: u64,
+    effective_sell_volume: u128,
     wall_sensitivity_scaled: u32,
 ) -> Result<NonZeroU64, PricingError> {
     if effective_sell_volume == 0 {
         return Ok(actual_liquidity);
     }
 
-    // Safe: u32 × u64 < u128::MAX
-    let scaled_pressure_ratio = wall_sensitivity_scaled as u128 * effective_sell_volume as u128
+    let scaled_pressure_ratio = (wall_sensitivity_scaled as u128)
+        .checked_mul(effective_sell_volume)
+        .ok_or(PricingError::MathOverflow)?
         / actual_liquidity.get() as u128;
 
-    let denominator = WALL_SENSITIVITY_SCALE + scaled_pressure_ratio;
+    let denominator = WALL_SENSITIVITY_SCALE
+        .checked_add(scaled_pressure_ratio)
+        .ok_or(PricingError::MathOverflow)?;
     let wall = actual_liquidity.get() as u128 * WALL_SENSITIVITY_SCALE / denominator;
 
     // Defensive: wall is always <= liquidity (u64) and >= 1
@@ -83,6 +86,28 @@ pub(crate) fn redemption_haircut_scaled(
     };
 
     Ok(curve_haircut)
+}
+
+/// [`redemption_haircut_scaled`] for any utilization, including one that rounds to
+/// zero: then only a zero exponent (`utilization^0 = 1`) gives the peg haircut.
+pub(crate) fn curve_haircut_scaled(
+    utilization: u128,
+    curve_peg_haircut_bps: u16,
+    curve_exponent_scaled: u32,
+) -> Result<u128, PricingError> {
+    match NonZeroU128::new(utilization) {
+        Some(utilization) => {
+            redemption_haircut_scaled(utilization, curve_peg_haircut_bps, curve_exponent_scaled)
+        }
+        None => {
+            validate_curve_exponent_scaled(curve_exponent_scaled)?;
+            Ok(if curve_exponent_scaled == 0 {
+                bps_to_hard_wall_scale(curve_peg_haircut_bps)
+            } else {
+                0
+            })
+        }
+    }
 }
 
 fn bps_to_hard_wall_scale(bps: u16) -> u128 {

@@ -77,7 +77,14 @@ interpolation for sub-day precision.
 ## `onre-pricing` crate
 
 The workspace includes `onre-pricing` (`crates/onre-pricing`), a zero-dependency
-`#![no_std]` pricing math library (v0.1.0, Rust 1.85+).
+`#![no_std]` pricing math library (v0.2.0, Rust 1.87+).
+
+v0.2.0 follows the OnRe program's programV6 math: Prop AMM volume epochs have fixed
+boundaries, so an ended epoch's net sell volume decays from the scheduled boundary
+instead of counting in full until the next trade. Quotes from v0.2.0 are only correct
+against a program that has this change; against the earlier program they can be too
+high. `onre_pricing::hard_wall` exposes the hard-wall building blocks the program
+itself calls.
 
 | Module | Purpose |
 |--------|---------|
