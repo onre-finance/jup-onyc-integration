@@ -1,5 +1,5 @@
 use crate::hard_wall_math::{
-    dynamic_wall_position, redemption_haircut_scaled, HARD_WALL_SCALE, HARD_WALL_SCALE_NZ,
+    curve_haircut_scaled, dynamic_wall_position, HARD_WALL_SCALE, HARD_WALL_SCALE_NZ,
 };
 use crate::types::{DampeningState, LiquidityParams};
 use crate::{
@@ -99,7 +99,7 @@ pub fn calculate_amount_out(
 /// Converts `amount_in` to token_out at `price` (token_out per token_in), before liquidity dampening.
 /// Applies the fee floored at `min_fee` and floors the result
 /// in favor of the protocol.
-fn calculate_amount_out_raw(
+pub fn calculate_amount_out_raw(
     amount_in: u64,
     price: u64,
     fee_bps: u16,
@@ -141,7 +141,11 @@ fn calculate_amount_out_raw(
     result.try_into().map_err(|_| PricingError::MathOverflow)
 }
 
-fn apply_hard_wall_liquidity_factor_at_time(
+/// Applies the sell dampening (hard wall) to a raw NAV output `amount_out`.
+///
+/// `liquidity` is the balance that pays the sell; `liquidity_cap` is the same balance
+/// or a lower TVL target. Returns the dampened output.
+pub fn apply_hard_wall_liquidity_factor_at_time(
     amount_out: u64,
     liquidity: u64,
     liquidity_cap: u64,
@@ -180,28 +184,21 @@ fn apply_hard_wall_liquidity_factor_at_time(
         time,
     )?;
 
+    // Safe: u64 × 1e12 < u128::MAX. A dust sell can round to zero utilization.
     let utilization_scaled = if amount_out == effective_liquidity {
-        HARD_WALL_SCALE_NZ.into()
+        HARD_WALL_SCALE
     } else {
-        let utilization_scaled =
-            amount_out.get() as u128 * HARD_WALL_SCALE / effective_liquidity.get() as u128;
-
-        match NonZeroU128::new(utilization_scaled) {
-            Some(utilization_scaled) => utilization_scaled,
-            // This can happen if the amount_out is very small in respect to the liquidity
-            None => return Ok(amount_out.get()),
-        }
+        amount_out.get() as u128 * HARD_WALL_SCALE / effective_liquidity.get() as u128
     };
 
-    let base_haircut = redemption_haircut_scaled(
+    let base_haircut = curve_haircut_scaled(
         utilization_scaled,
         dampening.max_haircut_bps,
         dampening.exponent_scaled,
     )?;
 
     let cadence_wave_y_scaled = cadence_wave_y_scaled(dampening, time)?;
-    let cadence_target_haircut =
-        cadence_wave_target_haircut_scaled(utilization_scaled, cadence_wave_y_scaled)?;
+    let cadence_target_haircut = cadence_haircut_scaled(utilization_scaled, cadence_wave_y_scaled)?;
     let haircut = base_haircut.max(cadence_target_haircut);
 
     let liquidity_factor = HARD_WALL_SCALE.saturating_sub(haircut);
@@ -229,7 +226,7 @@ fn dynamic_wall_liquidity_at_time(
 
     let wall_position = dynamic_wall_position(
         liquidity,
-        effective_sell_volume,
+        effective_sell_volume as u128,
         dampening.wall_sensitivity_scaled,
     )?;
 
@@ -241,47 +238,69 @@ fn preview_effective_sell_volume(
     incoming_sell_value: u64,
     time: u64,
 ) -> Result<u64, PricingError> {
-    let epoch_duration = dampening.epoch_duration_seconds;
+    effective_volume(
+        dampening.epoch_start,
+        dampening.epoch_duration_seconds,
+        time,
+        dampening.prev_net_sell_volume as u128,
+        dampening.sell_volume.saturating_sub(dampening.buy_volume) as u128,
+        incoming_sell_value as u128,
+    )?
+    .try_into()
+    .map_err(|_| PricingError::MathOverflow)
+}
+
+/// Directional pressure that prices a trade: the decayed previous-epoch net, plus the
+/// current net while the stored epoch is still running, plus the incoming trade.
+///
+/// Epoch boundaries are fixed multiples of `epoch_duration` from `epoch_start`:
+/// - inside the stored epoch, `prev_net` decays linearly from the epoch start;
+/// - in the epoch after it, `current_net` is the previous net and decays from that
+///   scheduled boundary, whether or not a trade has rolled the stored state yet;
+/// - before `epoch_start`, with no stored epoch, or after two or more epochs, only
+///   the incoming trade counts.
+pub(crate) fn effective_volume(
+    epoch_start: u64,
+    epoch_duration: u64,
+    time: u64,
+    prev_net: u128,
+    current_net: u128,
+    incoming: u128,
+) -> Result<u128, PricingError> {
     if epoch_duration == 0 {
         return Err(PricingError::InvalidEpochDuration);
     };
 
-    let elapsed = time.saturating_sub(dampening.epoch_start);
+    let elapsed = time.saturating_sub(epoch_start);
+    let duration = epoch_duration as u128;
 
-    if time < dampening.epoch_start
-        || dampening.epoch_start == 0
-        || elapsed >= epoch_duration.saturating_mul(2)
-    {
-        return Ok(incoming_sell_value);
+    if time < epoch_start || epoch_start == 0 || elapsed as u128 >= duration * 2 {
+        return Ok(incoming);
     }
 
-    let current_net = dampening.sell_volume.saturating_sub(dampening.buy_volume);
-
     let (prev_net, curr_net, remaining) = if elapsed < epoch_duration {
-        let remaining = epoch_duration - elapsed;
-
-        (dampening.prev_net_sell_volume, current_net, remaining)
+        (prev_net, current_net, duration - elapsed as u128)
     } else {
-        let remaining = epoch_duration;
-
-        (current_net, 0, remaining)
+        // Safe: elapsed < 2 × epoch_duration was checked above
+        (current_net, 0, duration * 2 - elapsed as u128)
     };
 
-    // Safe: u64 × positive-i64 < 2^127 < u128::MAX;
-    let decayed_prev: u64 = (prev_net as u128 * remaining as u128 / epoch_duration as u128)
-        .try_into()
-        .map_err(|_| PricingError::MathOverflow)?;
-
-    let effective = decayed_prev
-        .checked_add(curr_net)
-        .ok_or(PricingError::MathOverflow)?
-        .checked_add(incoming_sell_value)
+    // Split the product so a u128 net cannot overflow during decay.
+    // Safe: (prev_net % duration) × remaining < duration² ≤ u128::MAX
+    let decayed_prev = (prev_net / duration)
+        .checked_mul(remaining)
+        .and_then(|whole| whole.checked_add((prev_net % duration) * remaining / duration))
         .ok_or(PricingError::MathOverflow)?;
 
-    Ok(effective)
+    decayed_prev
+        .checked_add(curr_net)
+        .and_then(|value| value.checked_add(incoming))
+        .ok_or(PricingError::MathOverflow)
 }
 
-fn cadence_wave_y_scaled(dampening: &DampeningState, time: u64) -> Result<u128, PricingError> {
+/// Cadence-wave amplitude at `time`: the configured wave ramped by the stored epoch's
+/// sell count, zero outside that epoch.
+pub fn cadence_wave_y_scaled(dampening: &DampeningState, time: u64) -> Result<u128, PricingError> {
     let threshold =
         NonZeroU32::new(dampening.cadence_threshold).ok_or(PricingError::InvalidCadenceConfig)?;
 
@@ -319,6 +338,17 @@ fn cadence_wave_y_scaled(dampening: &DampeningState, time: u64) -> Result<u128, 
         .ok_or(PricingError::MathOverflow)?;
 
     Ok(wave_y)
+}
+
+/// [`cadence_wave_target_haircut_scaled`] for any utilization; zero gives no haircut.
+pub(crate) fn cadence_haircut_scaled(
+    utilization: u128,
+    wave_y_scaled: u128,
+) -> Result<u128, PricingError> {
+    match NonZeroU128::new(utilization) {
+        Some(utilization) => cadence_wave_target_haircut_scaled(utilization, wave_y_scaled),
+        None => Ok(0),
+    }
 }
 
 fn cadence_wave_target_haircut_scaled(
@@ -923,21 +953,26 @@ mod tests {
     // --- second epoch (elapsed in [epoch_duration, 2×epoch_duration)) ---
 
     #[test]
-    fn second_epoch_current_net_becomes_prev_with_no_decay() {
+    fn second_epoch_current_net_becomes_prev_and_decays_from_the_boundary() {
         let state = DampeningState {
             sell_volume: 800,
             buy_volume: 300,
             ..default_state()
         };
 
-        // current_net=500 becomes prev_net, remaining=epoch_duration -> no decay
+        // At the boundary (elapsed=100): current_net=500 becomes prev_net at full weight
         // effective = 500 + 0 + 200 = 700
         let out = preview_effective_sell_volume(&state, 200, 1_100).unwrap();
         assert_eq!(out, 700);
 
-        // elapsed=150 (mid-second-epoch): remaining is always epoch_duration, so same result
+        // elapsed=150 (mid-second-epoch): remaining=50 -> decayed = 500*50/100 = 250
+        // effective = 250 + 0 + 200 = 450
         let out = preview_effective_sell_volume(&state, 200, 1_150).unwrap();
-        assert_eq!(out, 700);
+        assert_eq!(out, 450);
+
+        // elapsed=199 (end of second epoch): remaining=1 -> decayed = 500*1/100 = 5
+        let out = preview_effective_sell_volume(&state, 200, 1_199).unwrap();
+        assert_eq!(out, 205);
     }
 
     #[test]
