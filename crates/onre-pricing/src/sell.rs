@@ -271,7 +271,7 @@ pub fn preview_effective_sell_volume(
         (current_net, 0, remaining)
     };
 
-    // Safe: u64 × positive-i64 < 2^127 < u128::MAX;
+    // Safe: u64 × u64 < u128::MAX; the result fits u64 because remaining <= epoch_duration
     let decayed_prev: u64 = (prev_net as u128 * remaining as u128 / epoch_duration as u128)
         .try_into()
         .map_err(|_| PricingError::MathOverflow)?;
@@ -1715,5 +1715,31 @@ mod tests {
         assert_eq!((legacy(1_100), modular(1_100)), (120, 120));
         assert_eq!((legacy(1_150), modular(1_150)), (120, 70));
         assert_eq!((legacy(1_199), modular(1_199)), (120, 21));
+    }
+
+    #[test]
+    fn dust_sell_still_rejects_an_invalid_cadence_config() {
+        let liquidity = 10_000_000_000_000;
+        for state in [
+            DampeningState {
+                cadence_threshold: 0,
+                ..default_state()
+            },
+            DampeningState {
+                cadence_threshold: 1,
+                cadence_wave_scaled: 1_500, // not a multiple of the step
+                ..default_state()
+            },
+            DampeningState {
+                cadence_threshold: 1,
+                cadence_wave_scaled: 51_000, // above the maximum
+                ..default_state()
+            },
+        ] {
+            assert_eq!(
+                apply_hard_wall_liquidity_factor_at_time(3, liquidity, liquidity, &state, 1_000),
+                Err(PricingError::InvalidCadenceConfig)
+            );
+        }
     }
 }

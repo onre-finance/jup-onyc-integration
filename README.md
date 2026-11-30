@@ -80,7 +80,10 @@ The workspace includes `onre-pricing` (`crates/onre-pricing`), a zero-dependency
 `#![no_std]` pricing math library (v0.2.0, Rust 1.87+).
 
 v0.2.0 keeps the sell and buy quotes of v0.1.0 for the legacy instructions
-(`open_swap_buy`, `open_swap_sell`), whose volume epochs are anchored to trades. It
+(`open_swap_buy`, `open_swap_sell`), whose volume epochs are anchored to trades, for
+every configuration the program accepts. It differs only on a dust-sized sell whose
+utilization rounds to zero: with a zero curve exponent the peg haircut now applies,
+and an invalid curve or cadence configuration is now an error, as on-chain. It
 adds `onre_pricing::hard_wall`, the building blocks the on-chain program calls, with
 the fixed-boundary epochs of the modular Prop AMM (`take_offer`): there an ended
 epoch's net decays from the scheduled boundary instead of counting in full until the
