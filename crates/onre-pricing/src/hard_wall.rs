@@ -1,8 +1,12 @@
 //! Building blocks of the Prop AMM hard wall, for callers that keep their own
-//! pressure state (for example a tracker with both buy and sell directions).
+//! pressure state: the modular Prop AMM (`take_offer`), whose tracker has both buy
+//! and sell directions.
 //!
-//! [`crate::sell::apply_hard_wall_liquidity_factor_at_time`] composes them for the
-//! sell-only [`crate::DampeningState`].
+//! [`effective_volume`] uses **fixed epoch boundaries**, the modular rule. The legacy
+//! Prop AMM (`open_swap_sell`) keeps trade-anchored epochs:
+//! [`crate::sell::apply_hard_wall_liquidity_factor_at_time`] and
+//! [`crate::sell::preview_effective_sell_volume`] implement those for the sell-only
+//! [`crate::DampeningState`]. The wall and haircut functions here are common to both.
 use crate::hard_wall_math;
 use crate::{sell, PricingError};
 use core::num::NonZeroU64;
@@ -10,8 +14,9 @@ use core::num::NonZeroU64;
 /// Fixed-point scale of utilizations and haircuts: `1e12` = 100%.
 pub use crate::hard_wall_math::HARD_WALL_SCALE;
 
-/// Directional pressure that prices a trade: the decayed previous-epoch net, plus the
-/// current net while the stored epoch is still running, plus the incoming trade.
+/// Directional pressure that prices a modular Prop AMM trade: the decayed
+/// previous-epoch net, plus the current net while the stored epoch is still running,
+/// plus the incoming trade.
 ///
 /// Epoch boundaries are fixed multiples of `epoch_duration` from `epoch_start`:
 /// - inside the stored epoch, `prev_net` decays linearly from the epoch start;
