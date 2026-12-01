@@ -66,6 +66,33 @@ pub fn calculate_amount_out(
     min_fee: u64,
     liquidity: &LiquidityParams,
 ) -> Result<u64, PricingError> {
+    calculate_amount_out_with_tvl_price(
+        amount_in,
+        price,
+        price,
+        time,
+        fee_bps,
+        in_decimals,
+        out_decimals,
+        min_fee,
+        liquidity,
+    )
+}
+
+/// Like [`calculate_amount_out`], but the TVL that sizes the hard-wall reserve is priced at
+/// `tvl_price` (the program's `state.main_offer` price) instead of the sell offer's `price`.
+#[allow(clippy::too_many_arguments)]
+pub fn calculate_amount_out_with_tvl_price(
+    amount_in: u64,
+    price: u64,
+    tvl_price: u64,
+    time: u64,
+    fee_bps: u16,
+    in_decimals: u8,
+    out_decimals: u8,
+    min_fee: u64,
+    liquidity: &LiquidityParams,
+) -> Result<u64, PricingError> {
     let raw_amount_out = calculate_amount_out_raw(
         amount_in,
         price,
@@ -75,7 +102,7 @@ pub fn calculate_amount_out(
         out_decimals,
     )?;
 
-    let tvl = calculate_tvl(price, liquidity.circulating_supply)?;
+    let tvl = calculate_tvl(tvl_price, liquidity.circulating_supply)?;
 
     let liquidity_cap = calculate_liquidity_cap(
         liquidity.liquidity,
