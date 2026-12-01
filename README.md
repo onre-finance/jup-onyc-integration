@@ -103,6 +103,38 @@ next trade. The two rules agree inside the stored epoch and once it has expired.
 Used by `onre-titan` for both buy quotes (`onre_pricing::buy::calculate_amount_out`)
 and sell quotes (`onre_pricing::sell::calculate_amount_out`).
 
+## Jupiter adapter (`onre-jupiter`)
+
+`crates/onre-jupiter` implements Jupiter's `Amm` trait (`jupiter-amm-interface` 0.7) for the
+mainnet ONyc/USDG venue, reusing `onre-pricing` for all math. The pool key is the ONyc/USDG
+offer (`8w1BAUUn6RbAtU3BuCUNXzHR7cxNyNga9pJLQYgpXJU`); it targets the program as deployed
+today (v5 `open_swap_buy` / `open_swap_sell`) and returns `Swap::Placeholder` with a
+direction byte (`0` buy, `1` sell) plus the exact on-chain account metas. Exact-in only. The
+quote is computed at `AmmContext::clock_ref`.
+
+`jupiter-amm-interface` 0.7.0 is not on crates.io, so both it and `jupiter-amm-test-kit` are
+pinned by git revision. The workspace `Cargo.lock` is committed because LiteSVM 0.14 only
+builds with the lockfile Jupiter ships; do not `cargo update` it blindly.
+
+Parity tests (quote == on-chain output, executed in LiteSVM against the mainnet program):
+
+```bash
+cargo test -p onre-jupiter --test parity
+```
+
+Fixtures live in `crates/onre-jupiter/tests/fixtures/` (`onre.so` plus
+`accounts/<offer>/*.bin`). The quote depends on live state (epoch volumes, vault liquidity,
+clock), so refresh them from mainnet when needed or before changing the swap sizes:
+
+```bash
+REFRESH=1 RPC=https://api.mainnet-beta.solana.com \
+  cargo test -p onre-jupiter --test parity
+```
+
+Delete `tests/fixtures/onre.so` first to re-dump the program as well. Sell sizes in the tests
+were chosen for the current vault; after a refresh adjust them if the wall moved (see the
+comments in `tests/parity.rs`).
+
 ## Program Info
 
 | Property | Value |

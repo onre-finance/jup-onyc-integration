@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/onre-pricing"]
+members = [".", "crates/onre-pricing", "crates/onre-jupiter"]
 
 [package]
 name = "onre-titan"
