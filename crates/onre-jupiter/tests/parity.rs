@@ -231,3 +231,22 @@ fn encode_swap_data_validates_input() {
     assert!(encode_swap_data(&ph(Some(vec![2])), 5, 0).is_err());
     assert!(encode_swap_data(&ph(None), 5, 0).is_err());
 }
+
+#[test]
+fn failed_update_invalidates_quotes_until_next_good_update() {
+    let (mut amm, mut accounts) = load(&fixtures());
+    let amount = 10 * ONYC;
+    assert!(quote(&amm, ONYC_MINT, USDG_MINT, amount).is_ok());
+    let state = Pubkey::find_program_address(&[b"state"], &onre_jupiter::ONRE_PROGRAM_ID).0;
+    // state.main_offer: payload offset 850
+    let acc = accounts.get_mut(&state).unwrap();
+    let good = acc.data[8 + 850..8 + 882].to_vec();
+    acc.data[8 + 850] ^= 1;
+    assert!(amm.update(&accounts).is_err());
+    assert!(!amm.is_active());
+    assert!(quote(&amm, ONYC_MINT, USDG_MINT, amount).is_err());
+    accounts.get_mut(&state).unwrap().data[8 + 850..8 + 882].copy_from_slice(&good);
+    amm.update(&accounts).unwrap();
+    assert!(amm.is_active());
+    assert!(quote(&amm, ONYC_MINT, USDG_MINT, amount).is_ok());
+}

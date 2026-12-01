@@ -369,6 +369,8 @@ impl Amm for OnreJupiterAmm {
     }
 
     fn update(&mut self, accounts: impl AccountProvider) -> Result<(), AmmError> {
+        // A failed update must not leave stale quotes behind.
+        self.live = None;
         let data = |k: &Pubkey| Ok::<_, AmmError>(accounts.try_get(k)?.data().to_vec());
         let owner = |k: &Pubkey| Ok::<_, AmmError>(*accounts.try_get(k)?.owner());
 
