@@ -9,7 +9,7 @@ use jupiter_amm_interface::{
     single_program_amm,
 };
 use onre_pricing::{
-    MAX_VECTORS, PriceVector, buy, find_active_vector_at, sell,
+    MAX_VECTORS, PriceVector, buy, calculate_step_price_at, find_active_vector_at, sell,
     types::{DampeningState, LiquidityParams},
 };
 use solana_account::ReadableAccount;
@@ -20,6 +20,8 @@ use std::sync::atomic::Ordering;
 pub const ONRE_PROGRAM_ID: Pubkey = pubkey!("onreuGhHHgVzMWSkj2oQDLDtvvGvoepBPkqyaubFcwe");
 /// The mainnet ONyc/USDG offer (`offer` PDA of USDG -> ONyc); the pool key for Jupiter.
 pub const ONYC_USDG_OFFER: Pubkey = pubkey!("8w1BAUUn6RbAtU3BuCUNXzHR7cxNyNga9pJLQYgpXJU");
+/// `state.main_offer` today (the USDC -> ONyc offer). Its price sets the TVL for the hard wall.
+pub const MAIN_OFFER: Pubkey = pubkey!("E88zkA9Pxb1i8EfSHrEW5ZUe6hiQbo8DHWQ3WhDFw7p6");
 pub const ONYC_MINT: Pubkey = pubkey!("5Y8NV33Vv7WbnLfq3zBcKSdYPrk7g2KoiQoe7M2tcxp5");
 pub const USDG_MINT: Pubkey = pubkey!("2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH");
 
@@ -29,22 +31,28 @@ pub const OP_SELL: u8 = 1;
 pub const OPEN_SWAP_BUY_DISCRIMINATOR: [u8; 8] = [143, 202, 194, 184, 129, 189, 219, 139];
 pub const OPEN_SWAP_SELL_DISCRIMINATOR: [u8; 8] = [93, 206, 188, 72, 45, 138, 181, 71];
 
-/// Native instruction data for `Swap::Placeholder { data: [op] }`:
-/// `discriminator(8) + amount(u64) + minimum_out(u64)`. `minimum_out` is 0 here because the
-/// test kit asserts the exact output; the router sets its own slippage bound.
-pub fn encode_swap_data(swap: &Swap, in_amount: u64) -> Vec<u8> {
-    let Swap::Placeholder { data: Some(d) } = swap else {
-        panic!("unexpected swap variant: {swap:?}");
-    };
-    let disc = if d[0] == OP_BUY {
-        OPEN_SWAP_BUY_DISCRIMINATOR
-    } else {
-        OPEN_SWAP_SELL_DISCRIMINATOR
+/// Native instruction data for `Swap::Placeholder { data: Some([op]) }`:
+/// `discriminator(8) + amount(u64) + minimum_out(u64)`. `op` must be [`OP_BUY`] or [`OP_SELL`].
+///
+/// Jupiter passes `minimum_out = 0`: it checks slippage once at the end of the route, not per
+/// leg. Callers with their own bound can pass it here.
+pub fn encode_swap_data(
+    swap: &Swap,
+    in_amount: u64,
+    minimum_out: u64,
+) -> Result<Vec<u8>, AmmError> {
+    let disc = match swap {
+        Swap::Placeholder { data: Some(d) } => match d.as_slice() {
+            [OP_BUY] => OPEN_SWAP_BUY_DISCRIMINATOR,
+            [OP_SELL] => OPEN_SWAP_SELL_DISCRIMINATOR,
+            _ => return Err(format!("invalid swap data: {d:?}").into()),
+        },
+        _ => return Err(format!("unexpected swap variant: {swap:?}").into()),
     };
     let mut out = disc.to_vec();
     out.extend_from_slice(&in_amount.to_le_bytes());
-    out.extend_from_slice(&0u64.to_le_bytes());
-    out
+    out.extend_from_slice(&minimum_out.to_le_bytes());
+    Ok(out)
 }
 
 const TOKEN_PROGRAM: Pubkey = pubkey!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -187,7 +195,12 @@ struct Live {
     offer: OfferData,
     is_killed: bool,
     max_supply: u64,
-    main_offer: Pubkey,
+    max_mint_amount: u64,
+    /// ONyc mint authority is the program's `mint_authority` PDA: buys mint (and are capped),
+    /// otherwise they pay out of the offer vault.
+    program_mints_onyc: bool,
+    /// `state.main_offer` vectors: the NAV that prices the TVL of the hard wall.
+    main_vectors: [PriceVector; MAX_VECTORS],
     pair: PairState,
     redemption_disabled: bool,
     redemption_fee_bps_sell: u16,
@@ -243,18 +256,31 @@ impl OnreJupiterAmm {
             l.onyc_decimals,
         )
         .map_err(|e| e.to_string())?;
-        if l.max_supply > 0 && l.onyc_supply.checked_add(out).ok_or("overflow")? > l.max_supply {
-            return Err("max supply exceeded".into());
+        // 0 disables either cap; both only apply when the program mints the output.
+        if l.program_mints_onyc {
+            if l.max_mint_amount > 0 && out > l.max_mint_amount {
+                return Err("max mint amount exceeded".into());
+            }
+            if l.max_supply > 0 && l.onyc_supply.checked_add(out).ok_or("overflow")? > l.max_supply
+            {
+                return Err("max supply exceeded".into());
+            }
         }
         Ok(out)
     }
 
     fn quote_sell(&self, l: &Live, now: u64, amount: u64) -> Result<u64, AmmError> {
         let vector = find_active_vector_at(&l.offer.vectors, now).map_err(|e| e.to_string())?;
-        sell::calculate_amount_out_from_vector(
-            vector,
-            now,
+        let price = |v: &PriceVector| {
+            calculate_step_price_at(v.apr, v.base_price, v.base_time, v.price_fix_duration, now)
+        };
+        // The sell is priced on the pool's offer, the TVL on `state.main_offer`.
+        let main_vector = find_active_vector_at(&l.main_vectors, now).map_err(|e| e.to_string())?;
+        sell::calculate_amount_out_with_tvl_price(
             amount,
+            price(vector).map_err(|e| e.to_string())?,
+            price(main_vector).map_err(|e| e.to_string())?,
+            now,
             l.redemption_fee_bps_sell,
             l.onyc_decimals,
             l.usdg_decimals,
@@ -331,6 +357,7 @@ impl Amm for OnreJupiterAmm {
         vec![
             self.offer_key,
             self.state_key,
+            MAIN_OFFER,
             self.offer.token_in_mint,
             self.offer.token_out_mint,
             self.pair_key,
@@ -352,10 +379,23 @@ impl Amm for OnreJupiterAmm {
             return Err("offer mints changed".into());
         }
 
+        // `state.main_offer` is not known before `state` is read, so it is pinned to the
+        // current one (checked below); a change needs a new release.
+        let main = OfferData::load(&data(&MAIN_OFFER)?)?;
+        if owner(&MAIN_OFFER)? != ONRE_PROGRAM_ID
+            || main.token_out_mint != self.offer.token_out_mint
+        {
+            return Err("invalid main offer account".into());
+        }
+
         let s = data(&self.state_key)?;
         // State is borsh: boss(32) proposed_boss(32) is_killed(1) onyc_mint(32) admins(20*32)
         // approver1(32) approver2(32) bump(1) max_supply(8) redemption_admin(32) max_mint_amount(8) main_offer(32) reserved(56)
         let st = Rd::new(&s, &DISC_STATE, 938, "state")?;
+
+        if st.key(850) != MAIN_OFFER {
+            return Err("state.main_offer changed".into());
+        }
 
         let ro = data(&self.redemption_offer_key)?;
         // offer(32) in(32) out(32) executed(16) requested(16) fee(2) counter(8) bump(1) vault_target_bps(2) disabled(1) fee_sell(2) reserved(104)
@@ -387,7 +427,10 @@ impl Amm for OnreJupiterAmm {
         self.live = Some(Live {
             is_killed: st.u8(64) != 0,
             max_supply: st.u64(802),
-            main_offer: st.key(850),
+            max_mint_amount: st.u64(842),
+            program_mints_onyc: onyc[..4] == [1, 0, 0, 0]
+                && onyc[4..36] == pda(&[b"mint_authority"]).to_bytes(),
+            main_vectors: main.vectors,
             pair: PairState::load(&data(&self.pair_key)?)?,
             redemption_disabled: ro.u8(141) != 0,
             redemption_fee_bps_sell: ro.u16(142),
@@ -421,6 +464,9 @@ impl Amm for OnreJupiterAmm {
         } else {
             return Err("unsupported mint pair".into());
         };
+        if out_amount == 0 {
+            return Err("zero output".into());
+        }
         // Fees are already inside out_amount (the rate is the net price), so fee_amount stays 0.
         Ok(Quote {
             in_amount: p.amount,
@@ -462,6 +508,15 @@ impl Amm for OnreJupiterAmm {
         let mgmt = pda(&[b"configurable_vault", b"management_fee"]);
         let perf = pda(&[b"configurable_vault", b"performance_fee"]);
 
+        // The program only accepts the signer's canonical ATAs (and creates the output ATA with
+        // the signer as payer), so reject any other account instead of building a failing swap.
+        let (user_in, user_out) = (ata(&user, tin, tin_p), ata(&user, tout, tout_p));
+        if !sp.missing_dynamic_accounts_as_default
+            && (sp.source_token_account, sp.destination_token_account) != (user_in, user_out)
+        {
+            return Err("token accounts must be the signer's canonical ATAs".into());
+        }
+
         let w = |k: Pubkey| AccountMeta::new(k, false);
         let r = |k: Pubkey| AccountMeta::new_readonly(k, false);
         // Shared prefix: offer .. token_out program, user ATAs.
@@ -486,8 +541,8 @@ impl Amm for OnreJupiterAmm {
             r(*tin_p),
             w(*tout),
             r(*tout_p),
-            w(sp.source_token_account),
-            w(sp.destination_token_account),
+            w(user_in),
+            w(user_out),
             w(proceeds),
             w(ata(&proceeds, tin, tin_p)),
             w(fee_vault),
@@ -513,7 +568,7 @@ impl Amm for OnreJupiterAmm {
             AccountMeta::new(user, true),
             r(ATA_PROGRAM),
             r(SYSTEM_PROGRAM),
-            r(l.main_offer),
+            r(MAIN_OFFER),
         ]);
         if !is_buy {
             m.push(r(ata(&offer_va, &ONYC_MINT, onyc_p)));
@@ -526,6 +581,7 @@ impl Amm for OnreJupiterAmm {
         })
     }
 
+    /// Buys use 34 accounts, sells 31; the trait is not direction-aware, so this is the max.
     fn get_accounts_len(&self) -> usize {
         34
     }
@@ -536,7 +592,11 @@ impl Amm for OnreJupiterAmm {
 
     fn is_active(&self) -> bool {
         self.live.as_ref().is_some_and(|l| {
-            !l.is_killed && !l.offer.disabled && l.pair.enabled && !l.redemption_disabled
+            !l.is_killed
+                && !l.offer.disabled
+                && l.offer.allow_permissionless
+                && l.pair.enabled
+                && !l.redemption_disabled
         })
     }
 }

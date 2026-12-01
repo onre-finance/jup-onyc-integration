@@ -116,6 +116,31 @@ quote is computed at `AmmContext::clock_ref`.
 pinned by git revision. The workspace `Cargo.lock` is committed because LiteSVM 0.14 only
 builds with the lockfile Jupiter ships; do not `cargo update` it blindly.
 
+Constraints and notes for Jupiter:
+
+- **User token accounts**: the program only accepts the signer's canonical ATAs (the
+  `token_transfer_authority`) and creates the output ATA itself, with the signer paying the
+  rent. `get_swap_and_account_metas` therefore errors if the passed source/destination are not
+  those ATAs (instead of silently substituting them, which would spend from an account the
+  router did not fund).
+- **Address lookup table**: 32 of the account metas are static (offer, pair state, redemption
+  offer, state, main offer `E88z…`, the offer / redemption / proceeds / fee / permissionless /
+  mint-authority / reserve / management-fee / performance-fee vault authorities and their ATAs,
+  buffer state, market stats, excluded-balance PDA, both mints and token programs, the
+  instructions sysvar, the ATA and system programs). Only the signer and its two ATAs vary, so
+  a route through this venue only fits in a transaction with an ALT holding those static
+  accounts. No ALT has been created on chain.
+- **`minimum_out`**: `encode_swap_data` takes it as a parameter; Jupiter passes `0` because it
+  checks slippage at the end of the route.
+- **Account count**: buys use 34 accounts and sells 31; `get_accounts_len` returns the max (34).
+- **Not quotable (quote error / `is_active` false)**: program killed, offer disabled,
+  `allow_permissionless` off, pair state disabled, or the *redemption* offer disabled. The last
+  also closes buys; that is deliberately conservative. Zero-output quotes are errors. Buys are
+  also rejected above `max_mint_amount` / `max_supply` (0 = unlimited) when the program mints
+  ONyc.
+- **Main offer**: the sell's hard-wall TVL is priced on `state.main_offer`, which is pinned to
+  `E88z…`; `update` errors if `state.main_offer` ever changes.
+
 Parity tests (quote == on-chain output, executed in LiteSVM against the mainnet program):
 
 ```bash
