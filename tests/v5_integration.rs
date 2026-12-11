@@ -367,8 +367,7 @@ fn test_atomic_sell_quote_executes_against_funded_usdg_liquidity() {
     ctx.send_ixs(&[configure_ix], &[&boss])
         .expect("configure_prop_amm failed");
 
-    // LiteSVM 0.6 compatibility: the current program lazily initializes these
-    // PDAs with SIMD-0312, covered by onre-sol's own LiteSVM 0.14 suite.
+    // Pre-seeded like the other lazily created PDAs; see `create_configurable_vault`.
     let proceeds_vault = create_configurable_vault(&mut ctx.svm, SEED_PROP_AMM_PROCEEDS_VAULT, 5);
     let sell_fee_vault = create_configurable_vault(&mut ctx.svm, SEED_PROP_AMM_SELL_FEE_VAULT, 8);
 

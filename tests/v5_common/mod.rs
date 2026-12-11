@@ -164,10 +164,10 @@ pub fn create_token_account(
 
 /// Seeds an already-initialized v5 configurable-vault authority.
 ///
-/// LiteSVM 0.6 predates the runtime's SIMD-0312
-/// `CreateAccountAllowPrefund` instruction used by current onre-sol for lazy
-/// PDA creation. Pre-seeding lets this compatibility suite exercise the real
-/// mint instruction; onre-sol's own LiteSVM 0.14 suite covers lazy creation.
+/// Current onre-sol creates these PDAs lazily with the runtime's SIMD-0312
+/// `CreateAccountAllowPrefund` instruction, which LiteSVM 0.6 lacked. The suite
+/// still pre-seeds them, so its setup is the same for every program binary it
+/// loads; onre-sol's own LiteSVM suite covers lazy creation.
 pub fn create_configurable_vault(svm: &mut LiteSVM, vault_seed: &[u8], kind: u8) -> Pubkey {
     const CONFIGURABLE_VAULT_DISCRIMINATOR: [u8; 8] = [208, 230, 235, 106, 163, 86, 250, 199];
 
@@ -191,8 +191,7 @@ pub fn create_configurable_vault(svm: &mut LiteSVM, vault_seed: &[u8], kind: u8)
     vault
 }
 
-/// Pre-seeds MarketStats for the same LiteSVM 0.6 compatibility reason as
-/// `create_configurable_vault`.
+/// Pre-seeds MarketStats for the same reason as `create_configurable_vault`.
 pub fn create_market_stats(svm: &mut LiteSVM) -> Pubkey {
     const MARKET_STATS_DISCRIMINATOR: [u8; 8] = [240, 45, 182, 233, 92, 118, 209, 83];
 

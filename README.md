@@ -95,7 +95,7 @@ next trade. The two rules agree inside the stored epoch and once it has expired.
 | `sell` | Sell-side amount calculation with liquidity dampening and hard wall mechanics |
 | `pricing` | Vector selection, step price calculation, daily-compounded price growth, fee math |
 | `types` | `PriceVector`, `DampeningState`, `LiquidityParams` |
-| `hard_wall` | Public hard-wall building blocks: effective volume with fixed epoch boundaries, wall position, curve and cadence haircuts |
+| `hard_wall` | Public hard-wall building blocks: effective volume with fixed epoch boundaries, wall position, curve and cadence haircuts, cadence start shift |
 | `hard_wall_math` (private) | Dynamic wall position, redemption haircut, Q40 fixed-point exponentiation |
 | `constants` | `APR_SCALE`, `PRICE_DECIMALS`, `MAX_VECTORS`, `MAX_BASIS_POINTS`, `SECONDS_IN_DAY` |
 | `error` | `PricingError` enum |
@@ -192,7 +192,9 @@ cd ../onre-sol && git checkout master && anchor build
 ```
 
 The binary is loaded from `../onre-sol/target/deploy/onreapp.so` by default;
-override with `ONREAPP_SO_PATH`.
+override with `ONREAPP_SO_PATH`. LiteSVM 0.18 loads both SBPF v3 (current builds)
+and SBPF v0 (the mainnet v5 binary). The adapter uses the Solana 4 crates of
+Titan's integration template (Rust 1.89+); the tests need Rust 1.97.1+ for LiteSVM.
 
 ## Titan Requirements
 
