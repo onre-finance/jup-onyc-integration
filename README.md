@@ -192,7 +192,9 @@ cd ../onre-sol && git checkout master && anchor build
 ```
 
 The binary is loaded from `../onre-sol/target/deploy/onreapp.so` by default;
-override with `ONREAPP_SO_PATH`.
+override with `ONREAPP_SO_PATH`. LiteSVM 0.18 loads both SBPF v3 (current builds)
+and SBPF v0 (the mainnet v5 binary). The adapter uses the Solana 4 crates of
+Titan's integration template (Rust 1.89+); the tests need Rust 1.97.1+ for LiteSVM.
 
 ## Titan Requirements
 
