@@ -100,6 +100,9 @@ next trade. The two rules agree inside the stored epoch and once it has expired.
 | `constants` | `APR_SCALE`, `PRICE_DECIMALS`, `MAX_VECTORS`, `MAX_BASIS_POINTS`, `SECONDS_IN_DAY` |
 | `error` | `PricingError` enum |
 
+`cadence_start_shift_scaled` and `cadence_haircut_shifted_scaled` were added after
+the `onre-pricing-v0.2.0` tag and require revision `afab159` or later.
+
 Used by `onre-titan` for both buy quotes (`onre_pricing::buy::calculate_amount_out`)
 and sell quotes (`onre_pricing::sell::calculate_amount_out`).
 

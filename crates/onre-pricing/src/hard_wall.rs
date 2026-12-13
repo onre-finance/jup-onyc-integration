@@ -312,6 +312,39 @@ mod tests {
     }
 
     #[test]
+    fn shifted_haircut_floors_the_interpolation() {
+        // For floored shifted utilization x, ease = floor(8 × x × S / (S + 7 × x))
+        // and haircut = floor(ease × wave_y / 30_000) for these uncapped cases.
+
+        // (9/10) × 3 = 2.7, so x = 100_000_000_002.
+        // floor(800_000_000_016 × S / 1_700_000_000_014) = 470_588_235_299.
+        // floor(470_588_235_299 / 30) = 15_686_274_509.
+        assert_eq!(
+            cadence_haircut_shifted_scaled(3, 1_000, S / 10),
+            Ok(15_686_274_509)
+        );
+
+        // ((S - 1) / S) × 2 = 2 - 2/S, so x = 2.
+        // floor(16 × S / (S + 14)) = 15, and floor(15 / 3) = 5.
+        assert_eq!(cadence_haircut_shifted_scaled(2, 10_000, 1), Ok(5));
+
+        // (3/4) × 5 = 3.75, so x = 250_000_000_003.
+        // floor(2_000_000_000_024 × S / 2_750_000_000_021) = 727_272_727_275.
+        // floor(727_272_727_275 / 2) = 363_636_363_637.
+        assert_eq!(
+            cadence_haircut_shifted_scaled(5, 15_000, S / 4),
+            Ok(363_636_363_637)
+        );
+
+        // (1/2) × (S - 1) = S/2 - 0.5, so x = S - 1.
+        // floor((8S - 8) × S / (8S - 7)) = S - 1, and the wave factor is 1.
+        assert_eq!(
+            cadence_haircut_shifted_scaled(S - 1, 30_000, S / 2),
+            Ok(999_999_999_999)
+        );
+    }
+
+    #[test]
     fn shifted_haircut_is_bounded_and_non_decreasing_in_utilization() {
         let steps = 1_000;
         let mut utilizations = vec![0, 1, 2, 10, 1_000, 1_000_000];
