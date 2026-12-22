@@ -1,35 +1,27 @@
-use crate::constants::{
-    AMM_LABEL, ASSOCIATED_TOKEN_PROGRAM, ONRE_PROGRAM_ID, OPEN_SWAP_BUY_DISCRIMINATOR,
-    OPEN_SWAP_SELL_DISCRIMINATOR, SEED_BUFFER_STATE, SEED_CIRCULATING_SUPPLY_EXCLUDED_BALANCE,
-    SEED_CONFIGURABLE_VAULT, SEED_MANAGEMENT_FEE_VAULT, SEED_MARKET_STATS, SEED_MINT_AUTHORITY,
-    SEED_OFFER, SEED_OFFER_VAULT_AUTHORITY, SEED_PERFORMANCE_FEE_VAULT,
-    SEED_PERMISSIONLESS_AUTHORITY, SEED_PROP_AMM_BUY_FEE_VAULT, SEED_PROP_AMM_PAIR_STATE,
-    SEED_PROP_AMM_PROCEEDS_VAULT, SEED_PROP_AMM_SELL_FEE_VAULT, SEED_REDEMPTION_OFFER,
-    SEED_REDEMPTION_OFFER_VAULT_AUTHORITY, SEED_RESERVE_VAULT_AUTHORITY, SEED_STATE,
-    SYSTEM_PROGRAM, SYSVAR_INSTRUCTIONS, TAKE_OFFER_PERMISSIONLESS_DISCRIMINATOR, TOKEN_22_PROGRAM,
-    TOKEN_PROGRAM,
-};
-use crate::errors::OnreError;
-use crate::prop_amm::PropAmmPairState;
-use crate::redemption::RedemptionOffer;
-use crate::state::{CirculatingSupplyExcludedBalance, Offer, State};
-use crate::token_info::TokenInfo;
+use std::collections::HashMap;
+
 use async_trait::async_trait;
-use onre_pricing::MAX_VECTORS;
+use onre_pricing::types::LiquidityParams;
+use onre_pricing::{
+    calculate_step_price_at, find_active_vector_at, modular, DampeningState, PricingError,
+};
 use solana_account::Account;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
 use spl_associated_token_account::get_associated_token_address_with_program_id;
 use spl_token_2022::extension::StateWithExtensions;
 
-/// Swap direction for quote requests
+use crate::accounts::*;
+use crate::constants::*;
+use crate::errors::OnreError;
+use crate::token_info::TokenInfo;
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum SwapType {
     ExactIn,
     ExactOut,
 }
 
-/// Quote request parameters
 #[derive(Debug, Clone)]
 pub struct QuoteRequest {
     pub input_mint: Pubkey,
@@ -38,19 +30,6 @@ pub struct QuoteRequest {
     pub swap_type: SwapType,
 }
 
-impl QuoteRequest {
-    fn to_zero_result(&self, not_enough_liquidity: bool) -> QuoteResult {
-        QuoteResult {
-            input_mint: self.input_mint,
-            output_mint: self.output_mint,
-            amount: self.amount,
-            expected_output: 0,
-            not_enough_liquidity,
-        }
-    }
-}
-
-/// Quote result returned by the venue
 #[derive(Debug, Clone)]
 pub struct QuoteResult {
     pub input_mint: Pubkey,
@@ -64,33 +43,6 @@ pub struct QuoteResult {
 #[derive(Debug, Copy, Clone)]
 pub enum PoolProtocol {
     OnRe,
-}
-
-/// Operational status of the venue, surfaced as an explicit state
-/// (not a generic failure) so integrators can distinguish emergency
-/// controls from transient errors.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum VenueStatus {
-    /// Offer enabled and kill switch off
-    Active,
-    /// Global kill switch is on (`State.is_killed`)
-    KillSwitchActive,
-    /// This offer is disabled (v5 `require_enabled`)
-    OfferDisabled,
-}
-
-#[derive(Debug, Copy, Clone)]
-enum SwapDirection {
-    Buy,
-    Sell,
-}
-
-impl From<PoolProtocol> for String {
-    fn from(protocol: PoolProtocol) -> Self {
-        match protocol {
-            PoolProtocol::OnRe => AMM_LABEL.to_string(),
-        }
-    }
 }
 
 /// Trait for account caching
@@ -107,1205 +59,659 @@ pub trait FromAccount {
         Self: Sized;
 }
 
-/// OnRe Trading Venue implementation
-#[derive(Clone)]
+/// Whether the offer can be routed, and if not, why. Anything but `Active` quotes as not
+/// enough liquidity.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VenueStatus {
+    Active,
+    /// Global kill switch (`State.is_killed`)
+    KillSwitchActive,
+    OfferDisabled,
+    ManagedTokenDisabled,
+    PricerDisabled,
+    QuoterDisabled,
+    FeeConfigDisabled,
+    /// Neither a Prop AMM sell nor a NAV buy, not priced by the canonical Pricer, or a sell
+    /// for an asset with more decimals than ONyc
+    UnsupportedRoute,
+    /// Neither the program nor its configured multisig is the managed mint's authority
+    ProgramNotMintAuthority,
+    /// ONyc's supply exclusions have not been set
+    SupplyExclusionsMissing,
+    /// A mint has a current or scheduled Token-2022 transfer fee
+    TransferFeeUnsupported,
+    /// A Token-2022 mint is paused, which stops all its transfers, mints and burns
+    TokenPaused,
+    /// A Token-2022 mint calls a hook program on transfers
+    TransferHookUnsupported,
+    /// An OnRe token account that a swap can go through is frozen. A swap that happens to
+    /// move nothing through it, such as a buy without a refill, would still execute.
+    VaultFrozen,
+}
+
+/// Batches one refresh may fetch while the OfferConfig keeps changing.
+const MAX_BATCHES: usize = 3;
+
+type AccountMap = HashMap<Pubkey, Account>;
+
+fn pda(seeds: &[&[u8]]) -> Pubkey {
+    Pubkey::find_program_address(seeds, &ONRE_PROGRAM_ID).0
+}
+
+/// Decodes a program account, or returns `None` if it has not been created.
+fn optional<T>(
+    accounts: &AccountMap,
+    key: Pubkey,
+    load: impl FnOnce(&[u8]) -> Option<T>,
+) -> Result<Option<T>, OnreError> {
+    let Some(account) = accounts
+        .get(&key)
+        .filter(|account| !account.data.is_empty())
+    else {
+        return Ok(None);
+    };
+    decode(key, account, load).map(Some)
+}
+
+fn required<T>(
+    accounts: &AccountMap,
+    key: Pubkey,
+    load: impl FnOnce(&[u8]) -> Option<T>,
+) -> Result<T, OnreError> {
+    optional(accounts, key, load)?.ok_or(OnreError::NoAccountFound(key))
+}
+
+fn decode<T>(
+    key: Pubkey,
+    account: &Account,
+    load: impl FnOnce(&[u8]) -> Option<T>,
+) -> Result<T, OnreError> {
+    if account.owner != ONRE_PROGRAM_ID {
+        return Err(OnreError::InvalidAccountOwner {
+            account: key,
+            expected: ONRE_PROGRAM_ID,
+            actual: account.owner,
+        });
+    }
+    load(&account.data).ok_or(OnreError::DeserializationFailed(key))
+}
+
+/// Everything read from chain besides the `OfferConfig` itself.
+#[derive(Clone, Debug)]
+struct Loaded {
+    status: VenueStatus,
+    managed_token: ManagedToken,
+    pricer: Pricer,
+    fee: FeeConfig,
+    /// The curve of a sell
+    prop_amm: Option<(DampeningState, u32)>,
+    curve_target_bps: u16,
+    token_in: TokenInfo,
+    token_out: TokenInfo,
+    /// Output tokens in the source vault, if the offer has one
+    inventory: Option<u64>,
+    excluded_supply: u64,
+    /// The BUFFER that currently accrues, if it is initialized
+    buffer: Option<Buffer>,
+}
+
+/// One direction of ONyc trading through the program's `take_offer`: a sell on a Prop AMM
+/// offer or a buy on a NAV offer. OnRe provides the address of each OfferConfig.
+#[derive(Clone, Debug)]
 pub struct OnreVenue {
-    pub offer_key: Pubkey,
-    pub offer: Offer,
-    pub state_key: Pubkey,
-    pub state: Option<State>,
-    pub prop_amm_pair_state_key: Pubkey,
-    pub prop_amm_pair_state: Option<PropAmmPairState>,
-    pub token_info: Vec<TokenInfo>,
-    pub token_out_supply: u64,
-
-    pub redemption_offer_key: Pubkey,
-    pub redemption_offer: Option<RedemptionOffer>,
-
-    pub redemption_vault_token_in_key: Pubkey,
-    pub redemption_vault_token_in_22_key: Pubkey,
-    pub redemption_vault_token_in: Option<spl_token_2022::state::Account>,
-
-    pub circulating_supply_excluded_balance_key: Pubkey,
-    pub circulating_supply_excluded_balance: Option<CirculatingSupplyExcludedBalance>,
-
-    initialized: bool,
+    key: Pubkey,
+    offer: OfferConfig,
+    /// From the FeeConfig, once that was read
+    fee_vault: Option<Pubkey>,
+    loaded: Option<Loaded>,
 }
 
 impl FromAccount for OnreVenue {
     fn from_account(pubkey: &Pubkey, account: &Account) -> Result<Self, OnreError> {
-        if account.owner != ONRE_PROGRAM_ID {
-            return Err(OnreError::InvalidAccountOwner {
-                account: *pubkey,
-                expected: ONRE_PROGRAM_ID,
-                actual: account.owner,
-            });
-        }
-        let offer = Offer::load(&account.data).ok_or(OnreError::DeserializationFailed(*pubkey))?;
-
-        let expected_offer = Pubkey::find_program_address(
-            &[
-                SEED_OFFER,
-                offer.token_in_mint.as_ref(),
-                offer.token_out_mint.as_ref(),
-            ],
-            &ONRE_PROGRAM_ID,
-        )
-        .0;
-        if *pubkey != expected_offer {
-            return Err(OnreError::InvalidPda {
-                expected: expected_offer,
-                actual: *pubkey,
-            });
-        }
-
-        if !offer.allow_permissionless() {
+        let offer = decode(*pubkey, account, OfferConfig::load)?;
+        if !offer.permissionless_instant {
             return Err(OnreError::PermissionlessNotAllowed);
         }
-
-        let (state_key, _) = Pubkey::find_program_address(&[SEED_STATE], &ONRE_PROGRAM_ID);
-
-        let (prop_amm_pair_state_key, _) = Pubkey::find_program_address(
-            &[SEED_PROP_AMM_PAIR_STATE, &pubkey.to_bytes()],
-            &ONRE_PROGRAM_ID,
-        );
-
-        // Redemption runs the opposite direction (ONyc -> USDC)
-        let (redemption_offer_key, _) = Pubkey::find_program_address(
-            &[
-                SEED_REDEMPTION_OFFER,
-                offer.token_out_mint.as_ref(),
-                offer.token_in_mint.as_ref(),
-            ],
-            &ONRE_PROGRAM_ID,
-        );
-
-        let (redemption_vault_authority, _) = Pubkey::find_program_address(
-            &[SEED_REDEMPTION_OFFER_VAULT_AUTHORITY],
-            &ONRE_PROGRAM_ID,
-        );
-
-        // Redemption vault holds the payout asset (token_in of the buy offer, e.g. USDC)
-        let redemption_vault_token_in_account = get_associated_token_address_with_program_id(
-            &redemption_vault_authority,
-            &offer.token_in_mint,
-            &TOKEN_PROGRAM,
-        );
-        let redemption_vault_token_in_account_22 = get_associated_token_address_with_program_id(
-            &redemption_vault_authority,
-            &offer.token_in_mint,
-            &TOKEN_22_PROGRAM,
-        );
-
-        let (excluded_balance_key, _) = Pubkey::find_program_address(
-            &[SEED_CIRCULATING_SUPPLY_EXCLUDED_BALANCE],
-            &ONRE_PROGRAM_ID,
-        );
-
-        Ok(OnreVenue {
-            offer_key: *pubkey,
+        Ok(Self {
+            key: *pubkey,
             offer,
-            state_key,
-            state: None,
-            prop_amm_pair_state_key,
-            prop_amm_pair_state: None,
-            token_info: Vec::new(),
-            token_out_supply: 0,
-
-            redemption_offer_key,
-            redemption_offer: None,
-
-            redemption_vault_token_in_key: redemption_vault_token_in_account,
-            redemption_vault_token_in_22_key: redemption_vault_token_in_account_22,
-            redemption_vault_token_in: None,
-
-            circulating_supply_excluded_balance_key: excluded_balance_key,
-            circulating_supply_excluded_balance: None,
-
-            initialized: false,
+            fee_vault: None,
+            loaded: None,
         })
     }
 }
 
 impl OnreVenue {
-    /// Check if venue is fully initialized
+    /// Whether the last [`update_state`](Self::update_state) succeeded.
     pub fn initialized(&self) -> bool {
-        self.initialized
+        self.loaded.is_some()
     }
 
-    /// Get the OnRe program ID
     pub fn program_id(&self) -> Pubkey {
         ONRE_PROGRAM_ID
     }
 
-    /// Get program dependencies
     pub fn program_dependencies(&self) -> Vec<Pubkey> {
         vec![ONRE_PROGRAM_ID, TOKEN_PROGRAM, TOKEN_22_PROGRAM]
     }
 
-    /// Get the market/offer ID
+    /// The OfferConfig.
     pub fn market_id(&self) -> Pubkey {
-        self.offer_key
+        self.key
     }
 
-    /// Get tradable mints (token_in and token_out)
-    pub fn tradable_mints(&self) -> Result<Vec<Pubkey>, OnreError> {
-        Ok(vec![self.offer.token_in_mint, self.offer.token_out_mint])
-    }
-
-    /// Get token decimals
-    pub fn decimals(&self) -> Result<Vec<i32>, OnreError> {
-        Ok(self.token_info.iter().map(|t| t.decimals).collect())
-    }
-
-    /// Get token info slice
-    pub fn get_token_info(&self) -> &[TokenInfo] {
-        &self.token_info
-    }
-
-    /// Get token by index
-    pub fn get_token(&self, i: usize) -> Result<&TokenInfo, OnreError> {
-        self.token_info
-            .get(i)
-            .ok_or(OnreError::TokenInfoIndexError(i))
-    }
-
-    /// Get protocol type
     pub fn protocol(&self) -> PoolProtocol {
         PoolProtocol::OnRe
     }
 
-    /// Operational status of the venue. Kill switch (global) dominates the
-    /// per-offer disabled flag.
-    pub fn status(&self) -> VenueStatus {
-        if let Some(state) = &self.state {
-            if state.is_killed() {
-                return VenueStatus::KillSwitchActive;
-            }
-        }
-        if self.offer.is_disabled() {
-            return VenueStatus::OfferDisabled;
-        }
-        VenueStatus::Active
-    }
-
-    /// Get human-readable label
     pub fn label(&self) -> String {
         AMM_LABEL.to_string()
     }
 
-    fn swap_direction(&self, quote_request: &QuoteRequest) -> Result<SwapDirection, OnreError> {
-        let offer = self.offer;
-        let (req_in, req_out) = (quote_request.input_mint, quote_request.output_mint);
-
-        if (offer.token_in_mint, offer.token_out_mint) == (req_in, req_out) {
-            Ok(SwapDirection::Buy)
-        } else if (offer.token_in_mint, offer.token_out_mint) == (req_out, req_in) {
-            Ok(SwapDirection::Sell)
-        } else if offer.token_in_mint == req_in {
-            Err(OnreError::InvalidMint(req_out))
-        } else {
-            Err(OnreError::InvalidMint(req_in))
-        }
+    /// The input and the output mint. The venue does not trade the reverse direction.
+    pub fn tradable_mints(&self) -> [Pubkey; 2] {
+        [self.offer.token_in_mint, self.offer.token_out_mint]
     }
 
-    /// Get pubkeys required for state update
-    pub fn get_required_pubkeys_for_update(&self) -> Result<Vec<Pubkey>, OnreError> {
-        Ok(vec![
-            self.offer_key,
-            self.state_key,
-            self.offer.token_in_mint,
-            self.offer.token_out_mint,
-            self.prop_amm_pair_state_key,
-            self.redemption_offer_key,
-            self.redemption_vault_token_in_key,
-            self.redemption_vault_token_in_22_key,
-            self.circulating_supply_excluded_balance_key,
-        ])
+    /// Token details in [`tradable_mints`](Self::tradable_mints) order.
+    pub fn token_info(&self) -> Result<[TokenInfo; 2], OnreError> {
+        self.loaded().map(|l| [l.token_in, l.token_out])
     }
 
-    /// Update venue state from account cache
-    pub async fn update_state(&mut self, cache: &dyn AccountsCache) -> Result<(), OnreError> {
-        let pubkeys = vec![
-            self.offer_key,
-            self.state_key,
-            self.offer.token_in_mint,
-            self.offer.token_out_mint,
-            self.prop_amm_pair_state_key,
-            self.redemption_offer_key,
-            self.redemption_vault_token_in_key,
-            self.redemption_vault_token_in_22_key,
-            self.circulating_supply_excluded_balance_key,
-        ];
+    pub fn status(&self) -> Result<VenueStatus, OnreError> {
+        self.loaded().map(|l| l.status)
+    }
 
-        let accounts = cache.get_accounts(&pubkeys).await?;
+    fn loaded(&self) -> Result<&Loaded, OnreError> {
+        self.loaded.as_ref().ok_or(OnreError::NotInitialized)
+    }
 
-        let [
-            offer_account,
-            state_account,
-            token_in_account,
-            token_out_account,
-            prop_amm_pair_state_account,
-            redemption_offer_account,
-            redemption_vault_token_in_account,
-            redemption_vault_token_in_22_account,
-            circulating_supply_excluded_balance_account,
-        ]: [Option<Account>; 9] = accounts
-            .try_into()
-            .map_err(|_| OnreError::FailedToFetchMultipleAccounts)?;
+    fn canonical_pricer(&self) -> Pubkey {
+        let mint = self.offer.managed_mint();
+        pda(&[SEED_PRICER, mint.as_ref(), &[0], &[0; 8]])
+    }
 
-        // Update offer
-        let offer_account = offer_account.ok_or(OnreError::NoAccountFound(self.offer_key))?;
-
-        if offer_account.owner != ONRE_PROGRAM_ID {
-            return Err(OnreError::InvalidAccountOwner {
-                account: self.offer_key,
-                expected: ONRE_PROGRAM_ID,
-                actual: offer_account.owner,
-            });
-        }
-
-        let updated_offer = Offer::load(&offer_account.data)
-            .ok_or(OnreError::DeserializationFailed(self.offer_key))?;
-        let (expected_offer_key, _) = Pubkey::find_program_address(
-            &[
-                SEED_OFFER,
-                updated_offer.token_in_mint.as_ref(),
-                updated_offer.token_out_mint.as_ref(),
+    /// Reserve, management and performance vaults of the legacy and the per-mint BUFFER.
+    fn buffer_vaults(&self) -> [[Pubkey; 3]; 2] {
+        let mint = self.offer.managed_mint();
+        let mint = mint.as_ref();
+        [
+            [
+                pda(&[SEED_RESERVE_VAULT_AUTHORITY]),
+                pda(&[SEED_CONFIGURABLE_VAULT, SEED_MANAGEMENT_FEE_VAULT]),
+                pda(&[SEED_CONFIGURABLE_VAULT, SEED_PERFORMANCE_FEE_VAULT]),
             ],
-            &ONRE_PROGRAM_ID,
-        );
-
-        if expected_offer_key != self.offer_key {
-            return Err(OnreError::InvalidPda {
-                expected: expected_offer_key,
-                actual: self.offer_key,
-            });
-        }
-        self.offer = updated_offer;
-
-        // Update state
-        let state_account = state_account.ok_or(OnreError::NoAccountFound(self.state_key))?;
-
-        if state_account.owner != ONRE_PROGRAM_ID {
-            return Err(OnreError::InvalidAccountOwner {
-                account: self.state_key,
-                expected: ONRE_PROGRAM_ID,
-                actual: state_account.owner,
-            });
-        }
-        self.state = Some(
-            State::load(&state_account.data)
-                .ok_or(OnreError::DeserializationFailed(self.state_key))?,
-        );
-
-        // Update token info
-        let token_in_info = token_in_account
-            .as_ref()
-            .map(|acc| TokenInfo::new(&self.offer.token_in_mint, acc))
-            .transpose()?
-            .ok_or(OnreError::NoAccountFound(self.offer.token_in_mint))?;
-
-        let token_out_info = token_out_account
-            .as_ref()
-            .map(|acc| TokenInfo::new(&self.offer.token_out_mint, acc))
-            .transpose()?
-            .ok_or(OnreError::NoAccountFound(self.offer.token_out_mint))?;
-
-        self.token_out_supply = token_out_info.supply;
-        self.token_info = vec![token_in_info, token_out_info];
-
-        // Update PropAmmPairState
-        let prop_amm_pair_state_account = prop_amm_pair_state_account
-            .ok_or(OnreError::NoAccountFound(self.prop_amm_pair_state_key))?;
-
-        self.prop_amm_pair_state = Some(
-            PropAmmPairState::load(&prop_amm_pair_state_account.data).ok_or(
-                OnreError::DeserializationFailed(self.prop_amm_pair_state_key),
-            )?,
-        );
-
-        // Now that we know the token program of token_in, we can choose the correct account
-        let redemption_vault_token_in_account = if token_in_info.is_token_2022 {
-            redemption_vault_token_in_22_account.ok_or(OnreError::NoAccountFound(
-                self.redemption_vault_token_in_22_key,
-            ))
-        } else {
-            redemption_vault_token_in_account.ok_or(OnreError::NoAccountFound(
-                self.redemption_vault_token_in_key,
-            ))
-        }?;
-
-        let redemption_vault_token_in =
-            StateWithExtensions::<spl_token_2022::state::Account>::unpack(
-                &redemption_vault_token_in_account.data,
-            )
-            .map_err(|_| OnreError::DeserializationFailed(self.redemption_vault_token_in_key))?
-            .base;
-
-        self.redemption_vault_token_in = Some(redemption_vault_token_in);
-
-        let redemption_offer_account =
-            redemption_offer_account.ok_or(OnreError::NoAccountFound(self.redemption_offer_key))?;
-        self.redemption_offer = Some(
-            RedemptionOffer::load(&redemption_offer_account.data)
-                .ok_or(OnreError::DeserializationFailed(self.redemption_offer_key))?,
-        );
-
-        let circulating_supply_excluded_balance_account =
-            circulating_supply_excluded_balance_account.ok_or(OnreError::NoAccountFound(
-                self.circulating_supply_excluded_balance_key,
-            ))?;
-
-        self.circulating_supply_excluded_balance = Some(
-            CirculatingSupplyExcludedBalance::load(
-                &circulating_supply_excluded_balance_account.data,
-            )
-            .ok_or(OnreError::DeserializationFailed(
-                self.circulating_supply_excluded_balance_key,
-            ))?,
-        );
-
-        self.initialized = true;
-
-        Ok(())
+            [
+                pda(&[SEED_BUFFER_RESERVE, mint]),
+                pda(&[SEED_BUFFER_MANAGEMENT, mint]),
+                pda(&[SEED_BUFFER_PERFORMANCE, mint]),
+            ],
+        ]
     }
 
-    /// Compute a quote for the given swap parameters
+    /// Owner and mint of the token accounts the offer trades through, besides the user's,
+    /// the fee vault's and the BUFFER's.
+    fn custody(&self) -> Vec<(Pubkey, Pubkey)> {
+        let c = &self.offer;
+        let intermediary = pda(&[SEED_PERMISSIONLESS_AUTHORITY]);
+        let mut custody = vec![
+            (intermediary, c.token_in_mint),
+            (intermediary, c.token_out_mint),
+        ];
+        custody.extend(c.source_vault.map(|vault| (vault, c.token_out_mint)));
+        custody.extend(
+            [
+                c.is_buy.then_some(c.proceeds_vault),
+                c.destination_vault,
+                c.haircut_vault,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|vault| (vault, c.token_in_mint)),
+        );
+        custody
+    }
+
+    /// Accounts to watch. OnRe can replace an offer's components, and the fee vault is only
+    /// known after the first `update_state`, so ask again after every one.
+    pub fn get_required_pubkeys_for_update(&self) -> Vec<Pubkey> {
+        let c = &self.offer;
+        let managed = c.managed_mint();
+        let mut keys = vec![
+            self.key,
+            pda(&[SEED_STATE]),
+            pda(&[SEED_MANAGED_TOKEN, managed.as_ref()]),
+            c.pricer,
+            c.quoter,
+            c.fee_config,
+            c.token_in_mint,
+            c.token_out_mint,
+            pda(&[SEED_SUPPLY_EXCLUSIONS, managed.as_ref()]),
+            pda(&[SEED_BUFFER, managed.as_ref()]),
+            pda(&[SEED_BUFFER_STATE]),
+            SYSVAR_CLOCK,
+        ];
+        keys.extend(c.pressure_state);
+        keys.extend(c.source_vault);
+        keys.extend(self.fee_vault);
+        let mut holders = self.custody();
+        holders.extend(self.fee_vault.map(|vault| (vault, c.token_in_mint)));
+        holders.extend(
+            self.buffer_vaults()
+                .as_flattened()
+                .iter()
+                .map(|v| (*v, managed)),
+        );
+        // For both token programs, since the mints may not be loaded yet.
+        for (vault, mint) in holders {
+            for program in [TOKEN_PROGRAM, TOKEN_22_PROGRAM] {
+                keys.push(get_associated_token_address_with_program_id(
+                    &vault, &mint, &program,
+                ));
+            }
+        }
+        keys
+    }
+
+    /// Refreshes the venue from one batch of accounts. If the OfferConfig in it references
+    /// other components, everything is fetched again, so the data in use always comes from
+    /// the last batch alone.
     ///
-    /// IMPORTANT: This must handle zero-input amounts without error
-    pub fn quote(&self, request: QuoteRequest) -> Result<QuoteResult, OnreError> {
-        // ExactOut not supported
+    /// On failure the venue returns `NotInitialized` until the next successful refresh. If
+    /// the cache does not hold replaced components yet, that is `NoAccountFound`, and
+    /// `get_required_pubkeys_for_update` then lists them.
+    pub async fn update_state(&mut self, cache: &dyn AccountsCache) -> Result<(), OnreError> {
+        self.loaded = None;
+        for _ in 0..MAX_BATCHES {
+            let keys = self.get_required_pubkeys_for_update();
+            let batch = cache.get_accounts(&keys).await?;
+            if batch.len() != keys.len() {
+                break;
+            }
+            let accounts: AccountMap = keys
+                .iter()
+                .zip(batch)
+                .filter_map(|(key, account)| Some((*key, account?)))
+                .collect();
+            self.offer = required(&accounts, self.key, OfferConfig::load)?;
+            if let Some(fee) = optional(&accounts, self.offer.fee_config, FeeConfig::load)? {
+                self.fee_vault = Some(fee.fee_vault);
+            }
+            if self.get_required_pubkeys_for_update() == keys {
+                self.loaded = Some(self.load(&accounts)?);
+                return Ok(());
+            }
+        }
+        Err(OnreError::FailedToFetchMultipleAccounts)
+    }
+
+    fn load(&self, accounts: &AccountMap) -> Result<Loaded, OnreError> {
+        let c = &self.offer;
+        let managed = c.managed_mint();
+        let state = required(accounts, pda(&[SEED_STATE]), State::load)?;
+        // Other managed tokens take a different account list.
+        if state.onyc_mint != managed {
+            return Err(OnreError::InvalidMint(managed));
+        }
+        let managed_token = required(
+            accounts,
+            pda(&[SEED_MANAGED_TOKEN, managed.as_ref()]),
+            ManagedToken::load,
+        )?;
+        let pricer = required(accounts, c.pricer, Pricer::load)?;
+        let quoter = required(accounts, c.quoter, Quoter::load)?;
+        let fee = required(accounts, c.fee_config, FeeConfig::load)?;
+        // Always exists, so its absence means that the cache does not hold it yet.
+        required(accounts, fee.fee_vault, |_| Some(()))?;
+        let prop_amm = c
+            .pressure_state
+            .map(|key| required(accounts, key, load_prop_amm))
+            .transpose()?;
+        let excluded_supply = optional(
+            accounts,
+            pda(&[SEED_SUPPLY_EXCLUSIONS, managed.as_ref()]),
+            load_excluded_supply,
+        )?;
+        let buffer = if state.per_mint_buffer {
+            let key = pda(&[SEED_BUFFER, managed.as_ref()]);
+            optional(accounts, key, Buffer::load_per_mint)?
+        } else {
+            optional(accounts, pda(&[SEED_BUFFER_STATE]), Buffer::load_legacy)?
+        };
+
+        // Without the Clock, or with an old one, a retired transfer fee only blocks the
+        // mint for longer.
+        let epoch = accounts
+            .get(&SYSVAR_CLOCK)
+            .and_then(|clock| clock.data.get(16..24)?.try_into().ok())
+            .map_or(0, u64::from_le_bytes);
+        let mint = |key| {
+            let account = accounts.get(&key).ok_or(OnreError::NoAccountFound(key))?;
+            TokenInfo::new(key, account, epoch)
+        };
+        let (token_in, token_out) = (mint(c.token_in_mint)?, mint(c.token_out_mint)?);
+
+        let (mut inventory, mut frozen) = (c.source_vault.map(|_| 0), false);
+        let mut custody = self.custody();
+        if fee.basis_points > 0 || fee.minimum > 0 {
+            custody.push((fee.fee_vault, c.token_in_mint));
+        }
+        if let Some(buffer) = &buffer {
+            let vaults = self.buffer_vaults()[usize::from(state.per_mint_buffer)];
+            for (vault, mints) in vaults.into_iter().zip(buffer.mints_to) {
+                custody.extend(mints.then_some((vault, managed)));
+            }
+        }
+        for (vault, mint) in custody {
+            let is_output = mint == token_out.pubkey;
+            let key = if is_output { token_out } else { token_in }.ata(&vault);
+            // A missing account holds zero, as on chain.
+            let Some(account) = accounts.get(&key).filter(|a| !a.data.is_empty()) else {
+                continue;
+            };
+            let holding =
+                StateWithExtensions::<spl_token_2022::state::Account>::unpack(&account.data)
+                    .map_err(|_| OnreError::DeserializationFailed(key))?
+                    .base;
+            frozen |= holding.is_frozen();
+            if is_output && Some(vault) == c.source_vault {
+                inventory = Some(holding.amount);
+            }
+        }
+        // Only `VaultConfig` vaults have targets; legacy vaults may serve as custody
+        // without any. One of those, the redemption authority, is a bare signing PDA with
+        // no account behind it.
+        let curve_target_bps = match c.source_vault {
+            Some(key) if key != pda(&[SEED_REDEMPTION_OFFER_VAULT_AUTHORITY]) => {
+                let vault = accounts.get(&key).ok_or(OnreError::NoAccountFound(key))?;
+                load_curve_target_bps(&vault.data).unwrap_or(0)
+            }
+            _ => 0,
+        };
+
+        let mint_authority = managed_token
+            .mint_multisig
+            .unwrap_or_else(|| pda(&[SEED_MINT_AUTHORITY]));
+        let managed_info = if c.is_buy { token_out } else { token_in };
+        let status = if state.is_killed {
+            VenueStatus::KillSwitchActive
+        } else if !c.enabled {
+            VenueStatus::OfferDisabled
+        } else if !managed_token.enabled {
+            VenueStatus::ManagedTokenDisabled
+        } else if !pricer.enabled {
+            VenueStatus::PricerDisabled
+        } else if !quoter.enabled {
+            VenueStatus::QuoterDisabled
+        } else if !fee.enabled {
+            VenueStatus::FeeConfigDisabled
+        } else if quoter.is_prop_amm == c.is_buy
+            || c.pricer != self.canonical_pricer()
+            // `onre-pricing` rounds the TVL target of such an asset unlike the program.
+            || !c.is_buy && token_out.decimals > token_in.decimals
+        {
+            VenueStatus::UnsupportedRoute
+        } else if managed_info.mint_authority != Some(mint_authority) {
+            VenueStatus::ProgramNotMintAuthority
+        } else if excluded_supply.is_none() {
+            VenueStatus::SupplyExclusionsMissing
+        } else if token_in.charges_fee || token_out.charges_fee {
+            VenueStatus::TransferFeeUnsupported
+        } else if token_in.has_transfer_hook || token_out.has_transfer_hook {
+            VenueStatus::TransferHookUnsupported
+        } else if token_in.paused || token_out.paused {
+            VenueStatus::TokenPaused
+        } else if frozen {
+            VenueStatus::VaultFrozen
+        } else {
+            VenueStatus::Active
+        };
+        Ok(Loaded {
+            status,
+            managed_token,
+            pricer,
+            fee,
+            prop_amm,
+            curve_target_bps,
+            token_in,
+            token_out,
+            inventory,
+            excluded_supply: excluded_supply.unwrap_or(0),
+            buffer,
+        })
+    }
+
+    fn check(&self, request: &QuoteRequest) -> Result<(), OnreError> {
         if request.swap_type == SwapType::ExactOut {
             return Err(OnreError::ExactOutNotSupported);
         }
-
-        let direction = self.swap_direction(&request)?;
-
-        // Handle zero-input
-        if request.amount == 0 {
-            return Ok(request.to_zero_result(false));
+        for (requested, mint) in [
+            (request.input_mint, self.offer.token_in_mint),
+            (request.output_mint, self.offer.token_out_mint),
+        ] {
+            if requested != mint {
+                return Err(OnreError::InvalidMint(requested));
+            }
         }
+        Ok(())
+    }
 
-        // Kill switch or v5 disabled offer: surface as no-liquidity, not an error
-        if self.status() != VenueStatus::Active {
-            return Ok(request.to_zero_result(true));
-        }
-
-        // Get current time for pricing
-        let current_time = std::time::SystemTime::now()
+    /// Quotes at the local clock. See [`quote_at`](Self::quote_at).
+    pub fn quote(&self, request: QuoteRequest) -> Result<QuoteResult, OnreError> {
+        let time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| OnreError::TimeError)?
             .as_secs();
+        self.quote_at(request, time)
+    }
 
-        let vectors: [onre_pricing::PriceVector; MAX_VECTORS] =
-            self.offer.vectors.map(|vector| vector.into());
-
-        // Find active pricing vector
-        let active_vector = match onre_pricing::find_active_vector_at(&vectors, current_time) {
-            Ok(vector) => vector,
-            Err(_) => {
-                return Ok(request.to_zero_result(true));
+    /// The exact on-chain output if the swap executes at cluster time `time` against
+    /// the loaded accounts.
+    ///
+    /// `not_enough_liquidity` means the offer cannot serve this amount: it is not
+    /// [`Active`](VenueStatus::Active), or the amount exceeds the vault or mint caps.
+    /// An amount too small to pay anything out quotes zero without the flag, and must
+    /// not be sent.
+    pub fn quote_at(&self, request: QuoteRequest, time: u64) -> Result<QuoteResult, OnreError> {
+        self.check(&request)?;
+        let loaded = self.loaded()?;
+        let output = if request.amount == 0 {
+            Some(0)
+        } else if loaded.status != VenueStatus::Active {
+            None
+        } else {
+            match self.amount_out(loaded, request.amount, time) {
+                Ok(output) => output,
+                Err(PricingError::InvalidAmount) => Some(0),
+                Err(_) => None,
             }
         };
-
-        // Get token decimals
-        let token_in_decimals = self.get_token(0)?.decimals as u8;
-        let token_out_decimals = self.get_token(1)?.decimals as u8;
-
-        let amount_out = match direction {
-            SwapDirection::Buy => {
-                let state = self.state.ok_or(OnreError::NotInitialized)?;
-
-                let amount_out = onre_pricing::buy::calculate_amount_out_from_vector(
-                    active_vector,
-                    current_time,
-                    request.amount,
-                    // Note: We are using the permisionless flow, which has its own fee_basis_points
-                    self.offer.fee_basis_points_permissionless,
-                    token_in_decimals,
-                    token_out_decimals,
-                )?;
-
-                // Check max supply
-                if state.max_supply > 0 {
-                    let new_supply = self
-                        .token_out_supply
-                        .checked_add(amount_out)
-                        .ok_or(OnreError::MathOverflow)?;
-
-                    if new_supply > state.max_supply {
-                        return Ok(request.to_zero_result(true));
-                    }
-                }
-
-                amount_out
-            }
-            SwapDirection::Sell => {
-                let prop_amm_state = self.prop_amm_pair_state.ok_or(OnreError::NotInitialized)?;
-                if prop_amm_state.is_disabled() {
-                    return Ok(request.to_zero_result(true));
-                }
-
-                let redemption_offer = self.redemption_offer.ok_or(OnreError::NotInitialized)?;
-                let excluded_balance = self
-                    .circulating_supply_excluded_balance
-                    .ok_or(OnreError::NotInitialized)?;
-                let redemption_vault_token_out = self
-                    .redemption_vault_token_in
-                    .ok_or(OnreError::NotInitialized)?;
-
-                let circulating_supply = self
-                    .token_out_supply
-                    .saturating_sub(excluded_balance.amount);
-
-                onre_pricing::sell::calculate_amount_out_from_vector(
-                    active_vector,
-                    current_time,
-                    request.amount,
-                    redemption_offer.fee_basis_points_prop_amm_sell,
-                    token_out_decimals,
-                    token_in_decimals,
-                    prop_amm_state.min_sell_fee(),
-                    &onre_pricing::types::LiquidityParams {
-                        liquidity: redemption_vault_token_out.amount,
-                        liquidity_cap_target_bps: redemption_offer.vault_target_bps,
-                        circulating_supply,
-                        dampening: prop_amm_state.to_dampening_state(),
-                    },
-                )?
-            }
-        };
-
         Ok(QuoteResult {
             input_mint: request.input_mint,
             output_mint: request.output_mint,
             amount: request.amount,
-            expected_output: amount_out,
-            not_enough_liquidity: false,
+            expected_output: output.unwrap_or(0),
+            not_enough_liquidity: output.is_none(),
         })
     }
 
-    /// Generate swap instruction for take_offer_permissionless
-    #[deprecated(note = "use generate_swap_instruction_v2 for the v5 integration")]
+    /// `None` if the source vault or a mint cap does not allow the trade.
+    fn amount_out(&self, l: &Loaded, amount: u64, time: u64) -> Result<Option<u64>, PricingError> {
+        // The local clock may lag the cluster clock that wrote these timestamps, which
+        // the program never sees in its future.
+        let time = time
+            .max(l.prop_amm.map_or(0, |(state, _)| state.epoch_start))
+            .max(l.buffer.as_ref().map_or(0, |buffer| buffer.last_accrual));
+
+        let vector = find_active_vector_at(&l.pricer.vectors, time)?;
+        let price = calculate_step_price_at(
+            vector.apr,
+            vector.base_price,
+            vector.base_time,
+            vector.price_fix_duration,
+            time,
+        )?;
+        let (fee_bps, min_fee) = (l.fee.basis_points, l.fee.minimum);
+        let (decimals_in, decimals_out) = (l.token_in.decimals, l.token_out.decimals);
+        let (out, supply) = match l.prop_amm {
+            Some((dampening, u0_max)) if !self.offer.is_buy => {
+                let params = LiquidityParams {
+                    liquidity: l.inventory.unwrap_or(0),
+                    liquidity_cap_target_bps: l.curve_target_bps,
+                    circulating_supply: l.token_in.supply.saturating_sub(l.excluded_supply),
+                    dampening,
+                };
+                let out = modular::calculate_prop_amm_sell(
+                    amount,
+                    price,
+                    time,
+                    fee_bps,
+                    decimals_in,
+                    decimals_out,
+                    min_fee,
+                    &params,
+                    u0_max,
+                )?;
+                (out, l.token_in.supply)
+            }
+            _ => {
+                let out = modular::calculate_nav_buy(
+                    amount,
+                    price,
+                    fee_bps,
+                    min_fee,
+                    decimals_in,
+                    decimals_out,
+                )?;
+                (out, l.token_out.supply)
+            }
+        };
+
+        // The BUFFER mints first, even when the trade itself burns or pays from custody.
+        let accrued = match &l.buffer {
+            Some(buffer) => modular::gross_buffer_accrual(
+                buffer.previous_supply,
+                buffer.gross_apr,
+                vector.apr,
+                time - buffer.last_accrual,
+            )?,
+            None => 0,
+        };
+        let mint = |supply: u64, minted: u64| {
+            let caps = &l.managed_token;
+            let supply = supply.checked_add(minted)?;
+            (minted == 0
+                || (caps.max_mint_amount == 0 || minted <= caps.max_mint_amount)
+                    && (caps.max_supply == 0 || supply <= caps.max_supply))
+                .then_some(supply)
+        };
+        // An inventory vault that receives BUFFER fees also gains this trade's accrual on
+        // chain. Not counted: it only refuses a buy of nearly the whole inventory.
+        let fits = mint(supply, accrued).is_some_and(|supply| match l.inventory {
+            Some(inventory) => out <= inventory,
+            None => mint(supply, out).is_some(),
+        });
+        Ok(fits.then_some(out))
+    }
+
+    /// Builds `take_offer` for `user`, who signs and pays rent for token accounts that
+    /// do not exist yet.
+    ///
+    /// * `minimum_amount_out` - enforced on chain; must be positive
+    /// * `deadline` - last unix second at which the swap may execute, inclusive.
+    ///   `u64::MAX` disables it
     pub fn generate_swap_instruction(
         &self,
         request: QuoteRequest,
         user: Pubkey,
+        minimum_amount_out: u64,
+        deadline: u64,
     ) -> Result<Instruction, OnreError> {
-        let state = self.state.as_ref().ok_or(OnreError::StateMissing)?;
+        self.check(&request)?;
+        if minimum_amount_out == 0 {
+            return Err(OnreError::InvalidMinimumOut);
+        }
+        let l = self.loaded()?;
+        let c = &self.offer;
+        let (token_in, token_out) = (l.token_in, l.token_out);
+        let managed = if c.is_buy { token_out } else { token_in };
+        let [legacy_buffer, buffer] = self
+            .buffer_vaults()
+            .map(|vaults| vaults.map(|vault| managed.ata(&vault)));
 
-        let token_in_info = self.get_token(0)?;
-        let token_out_info = self.get_token(1)?;
+        let read = |key| AccountMeta::new_readonly(key, false);
+        let write = |key| AccountMeta::new(key, false);
+        // Anchor reads the program ID as an omitted optional account.
+        let read_opt = |key: Option<Pubkey>| read(key.unwrap_or(ONRE_PROGRAM_ID));
+        let write_opt = |key: Option<Pubkey>| key.map_or_else(|| read(ONRE_PROGRAM_ID), write);
 
-        // Derive PDAs
-        let (vault_authority, _) =
-            Pubkey::find_program_address(&[SEED_OFFER_VAULT_AUTHORITY], &ONRE_PROGRAM_ID);
-        let (permissionless_authority, _) =
-            Pubkey::find_program_address(&[SEED_PERMISSIONLESS_AUTHORITY], &ONRE_PROGRAM_ID);
-        let (mint_authority, _) =
-            Pubkey::find_program_address(&[SEED_MINT_AUTHORITY], &ONRE_PROGRAM_ID);
+        let singleton_stats = pda(&[SEED_MARKET_STATS]);
+        let permissionless = pda(&[SEED_PERMISSIONLESS_AUTHORITY]);
+        let mint = managed.pubkey.as_ref();
 
-        // Derive token accounts
-        let vault_token_in = get_associated_token_address_with_program_id(
-            &vault_authority,
-            &token_in_info.pubkey,
-            &token_in_info.get_token_program(),
-        );
-        let vault_token_out = get_associated_token_address_with_program_id(
-            &vault_authority,
-            &token_out_info.pubkey,
-            &token_out_info.get_token_program(),
-        );
-        let permissionless_token_in = get_associated_token_address_with_program_id(
-            &permissionless_authority,
-            &token_in_info.pubkey,
-            &token_in_info.get_token_program(),
-        );
-        let permissionless_token_out = get_associated_token_address_with_program_id(
-            &permissionless_authority,
-            &token_out_info.pubkey,
-            &token_out_info.get_token_program(),
-        );
-
-        // User token accounts
-        let user_token_in = get_associated_token_address_with_program_id(
-            &user,
-            &token_in_info.pubkey,
-            &token_in_info.get_token_program(),
-        );
-        let user_token_out = get_associated_token_address_with_program_id(
-            &user,
-            &token_out_info.pubkey,
-            &token_out_info.get_token_program(),
-        );
-
-        // Boss fee account
-        let boss_token_in = get_associated_token_address_with_program_id(
-            &state.boss,
-            &token_in_info.pubkey,
-            &token_in_info.get_token_program(),
-        );
-
-        // Build instruction data: discriminator + amount (u64)
-        let mut data = Vec::with_capacity(16);
-        data.extend_from_slice(&TAKE_OFFER_PERMISSIONLESS_DISCRIMINATOR);
-        data.extend_from_slice(&request.amount.to_le_bytes());
-
-        // Build account metas
         let accounts = vec![
-            AccountMeta::new(self.offer_key, false),
-            AccountMeta::new_readonly(self.state_key, false),
-            AccountMeta::new_readonly(state.boss, false),
-            AccountMeta::new_readonly(vault_authority, false),
-            AccountMeta::new(vault_token_in, false),
-            AccountMeta::new(vault_token_out, false),
-            AccountMeta::new_readonly(permissionless_authority, false),
-            AccountMeta::new(permissionless_token_in, false),
-            AccountMeta::new(permissionless_token_out, false),
-            AccountMeta::new(token_in_info.pubkey, false),
-            AccountMeta::new_readonly(token_in_info.get_token_program(), false),
-            AccountMeta::new(token_out_info.pubkey, false),
-            AccountMeta::new_readonly(token_out_info.get_token_program(), false),
-            AccountMeta::new(user_token_in, false),
-            AccountMeta::new(user_token_out, false),
-            AccountMeta::new(boss_token_in, false),
-            AccountMeta::new_readonly(mint_authority, false),
-            AccountMeta::new_readonly(SYSVAR_INSTRUCTIONS, false),
+            read(self.key),
+            read(pda(&[SEED_MANAGED_TOKEN, mint])),
+            read(c.pricer),
+            read(c.quoter),
+            read(c.fee_config),
+            read(c.proceeds_vault),
+            read(l.fee.fee_vault),
+            write(token_in.pubkey),
+            write(token_out.pubkey),
+            write(token_in.ata(&user)),
+            write(token_out.ata(&user)),
+            // Sells have no proceeds: the managed input is burned or kept in custody.
+            write_opt(c.is_buy.then(|| token_in.ata(&c.proceeds_vault))),
+            write(token_in.ata(&l.fee.fee_vault)),
+            read(pda(&[SEED_MINT_AUTHORITY])),
+            read(pda(&[SEED_STATE])),
+            // BUFFER and reporting accounts. Both the per-mint and the legacy set are
+            // always passed, so OnRe's one-way BUFFER switch needs no router change.
+            write(pda(&[SEED_BUFFER, mint])),
+            read(self.canonical_pricer()),
+            write(l.managed_token.market_stats.unwrap_or(singleton_stats)),
+            write(singleton_stats),
+            read(pda(&[SEED_SUPPLY_EXCLUSIONS, mint])),
+            write(buffer[0]),
+            write(buffer[1]),
+            write(buffer[2]),
+            read_opt(l.managed_token.mint_multisig),
+            write(pda(&[SEED_BUFFER_STATE])),
+            write(legacy_buffer[0]),
+            write(legacy_buffer[1]),
+            write(legacy_buffer[2]),
+            read(SYSVAR_INSTRUCTIONS),
             AccountMeta::new(user, true),
-            AccountMeta::new_readonly(ASSOCIATED_TOKEN_PROGRAM, false),
-            AccountMeta::new_readonly(SYSTEM_PROGRAM, false),
+            read(token_in.token_program),
+            read(token_out.token_program),
+            read(ASSOCIATED_TOKEN_PROGRAM),
+            read(SYSTEM_PROGRAM),
+            // Custody. A role the offer does not configure must be omitted.
+            write_opt(c.pressure_state),
+            read_opt(c.source_vault),
+            write_opt(c.source_vault.map(|vault| token_out.ata(&vault))),
+            read_opt(c.destination_vault),
+            write_opt(c.destination_vault.map(|vault| token_in.ata(&vault))),
+            read_opt(c.haircut_vault),
+            write_opt(c.haircut_vault.map(|vault| token_in.ata(&vault))),
+            read(permissionless),
+            write(token_in.ata(&permissionless)),
+            write(token_out.ata(&permissionless)),
         ];
+
+        let mut data = TAKE_OFFER_DISCRIMINATOR.to_vec();
+        for value in [request.amount, minimum_amount_out, deadline] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        // approval_message: None. Permissionless offers reject an approval.
+        data.push(0);
 
         Ok(Instruction {
             program_id: ONRE_PROGRAM_ID,
             accounts,
             data,
         })
-    }
-
-    /// Generate the v5 swap instruction (`open_swap_buy` / `open_swap_sell`).
-    pub fn generate_swap_instruction_v2(
-        &self,
-        request: QuoteRequest,
-        user: Pubkey,
-    ) -> Result<Instruction, OnreError> {
-        let state = self.state.as_ref().ok_or(OnreError::StateMissing)?;
-        let direction = self.swap_direction(&request)?;
-
-        let (token_in_info, token_out_info) = match direction {
-            SwapDirection::Buy => (self.get_token(0)?, self.get_token(1)?),
-            SwapDirection::Sell => (self.get_token(1)?, self.get_token(0)?),
-        };
-        let token_in_mint = token_in_info.pubkey;
-        let token_out_mint = token_out_info.pubkey;
-        let token_in_program = token_in_info.get_token_program();
-        let token_out_program = token_out_info.get_token_program();
-
-        let onyc_mint = self.get_token(1)?.pubkey;
-        let onyc_program = self.get_token(1)?.get_token_program();
-
-        let pda = |seeds: &[&[u8]]| Pubkey::find_program_address(seeds, &ONRE_PROGRAM_ID).0;
-        let ata = |owner: &Pubkey, mint: &Pubkey, program: &Pubkey| {
-            get_associated_token_address_with_program_id(owner, mint, program)
-        };
-
-        // Shared PDAs (offer/redemption always use the canonical offer mint order)
-        let offer_pda = pda(&[
-            SEED_OFFER,
-            self.offer.token_in_mint.as_ref(),
-            self.offer.token_out_mint.as_ref(),
-        ]);
-        let prop_amm_pair_state = pda(&[SEED_PROP_AMM_PAIR_STATE, offer_pda.as_ref()]);
-        let redemption_offer = pda(&[
-            SEED_REDEMPTION_OFFER,
-            self.offer.token_out_mint.as_ref(),
-            self.offer.token_in_mint.as_ref(),
-        ]);
-        let state_pda = pda(&[SEED_STATE]);
-        let offer_vault_authority = pda(&[SEED_OFFER_VAULT_AUTHORITY]);
-        let redemption_vault_authority = pda(&[SEED_REDEMPTION_OFFER_VAULT_AUTHORITY]);
-        let prop_amm_proceeds_vault = pda(&[SEED_CONFIGURABLE_VAULT, SEED_PROP_AMM_PROCEEDS_VAULT]);
-        let mint_authority = pda(&[SEED_MINT_AUTHORITY]);
-        let buffer_state = pda(&[SEED_BUFFER_STATE]);
-        let reserve_vault_authority = pda(&[SEED_RESERVE_VAULT_AUTHORITY]);
-        let management_fee_vault = pda(&[SEED_CONFIGURABLE_VAULT, SEED_MANAGEMENT_FEE_VAULT]);
-        let performance_fee_vault = pda(&[SEED_CONFIGURABLE_VAULT, SEED_PERFORMANCE_FEE_VAULT]);
-        let market_stats = pda(&[SEED_MARKET_STATS]);
-        let excluded_balance = pda(&[SEED_CIRCULATING_SUPPLY_EXCLUDED_BALANCE]);
-
-        let (discriminator, accounts) = match direction {
-            SwapDirection::Buy => {
-                let prop_amm_buy_fee_vault =
-                    pda(&[SEED_CONFIGURABLE_VAULT, SEED_PROP_AMM_BUY_FEE_VAULT]);
-                let permissionless_authority = pda(&[SEED_PERMISSIONLESS_AUTHORITY]);
-
-                let accounts = vec![
-                    AccountMeta::new(offer_pda, false),
-                    AccountMeta::new(prop_amm_pair_state, false),
-                    AccountMeta::new_readonly(redemption_offer, false),
-                    AccountMeta::new_readonly(state_pda, false),
-                    AccountMeta::new_readonly(offer_vault_authority, false),
-                    AccountMeta::new_readonly(redemption_vault_authority, false),
-                    AccountMeta::new(
-                        ata(&offer_vault_authority, &token_in_mint, &token_in_program),
-                        false,
-                    ),
-                    AccountMeta::new(
-                        ata(&offer_vault_authority, &token_out_mint, &token_out_program),
-                        false,
-                    ),
-                    AccountMeta::new(
-                        ata(
-                            &redemption_vault_authority,
-                            &token_in_mint,
-                            &token_in_program,
-                        ),
-                        false,
-                    ),
-                    AccountMeta::new(token_in_mint, false),
-                    AccountMeta::new_readonly(token_in_program, false),
-                    AccountMeta::new(token_out_mint, false),
-                    AccountMeta::new_readonly(token_out_program, false),
-                    AccountMeta::new(ata(&user, &token_in_mint, &token_in_program), false),
-                    AccountMeta::new(ata(&user, &token_out_mint, &token_out_program), false),
-                    AccountMeta::new(prop_amm_proceeds_vault, false),
-                    AccountMeta::new(
-                        ata(&prop_amm_proceeds_vault, &token_in_mint, &token_in_program),
-                        false,
-                    ),
-                    AccountMeta::new(prop_amm_buy_fee_vault, false),
-                    AccountMeta::new(
-                        ata(&prop_amm_buy_fee_vault, &token_in_mint, &token_in_program),
-                        false,
-                    ),
-                    AccountMeta::new_readonly(permissionless_authority, false),
-                    AccountMeta::new(
-                        ata(&permissionless_authority, &token_in_mint, &token_in_program),
-                        false,
-                    ),
-                    AccountMeta::new(
-                        ata(
-                            &permissionless_authority,
-                            &token_out_mint,
-                            &token_out_program,
-                        ),
-                        false,
-                    ),
-                    AccountMeta::new_readonly(mint_authority, false),
-                    // BufferAccrualAccounts
-                    AccountMeta::new(buffer_state, false),
-                    AccountMeta::new(
-                        ata(&reserve_vault_authority, &onyc_mint, &onyc_program),
-                        false,
-                    ),
-                    AccountMeta::new(ata(&management_fee_vault, &onyc_mint, &onyc_program), false),
-                    AccountMeta::new(
-                        ata(&performance_fee_vault, &onyc_mint, &onyc_program),
-                        false,
-                    ),
-                    AccountMeta::new(market_stats, false),
-                    AccountMeta::new_readonly(excluded_balance, false),
-                    AccountMeta::new_readonly(SYSVAR_INSTRUCTIONS, false),
-                    AccountMeta::new(user, true),
-                    AccountMeta::new_readonly(ASSOCIATED_TOKEN_PROGRAM, false),
-                    AccountMeta::new_readonly(SYSTEM_PROGRAM, false),
-                    AccountMeta::new_readonly(state.main_offer, false),
-                ];
-                (OPEN_SWAP_BUY_DISCRIMINATOR, accounts)
-            }
-            SwapDirection::Sell => {
-                let prop_amm_sell_fee_vault =
-                    pda(&[SEED_CONFIGURABLE_VAULT, SEED_PROP_AMM_SELL_FEE_VAULT]);
-
-                let accounts = vec![
-                    AccountMeta::new(offer_pda, false),
-                    AccountMeta::new(prop_amm_pair_state, false),
-                    AccountMeta::new_readonly(redemption_offer, false),
-                    AccountMeta::new_readonly(state_pda, false),
-                    AccountMeta::new_readonly(offer_vault_authority, false),
-                    AccountMeta::new_readonly(redemption_vault_authority, false),
-                    AccountMeta::new(
-                        ata(
-                            &redemption_vault_authority,
-                            &token_in_mint,
-                            &token_in_program,
-                        ),
-                        false,
-                    ),
-                    AccountMeta::new(
-                        ata(
-                            &redemption_vault_authority,
-                            &token_out_mint,
-                            &token_out_program,
-                        ),
-                        false,
-                    ),
-                    AccountMeta::new(token_in_mint, false),
-                    AccountMeta::new_readonly(token_in_program, false),
-                    AccountMeta::new(token_out_mint, false),
-                    AccountMeta::new_readonly(token_out_program, false),
-                    AccountMeta::new(ata(&user, &token_in_mint, &token_in_program), false),
-                    AccountMeta::new(ata(&user, &token_out_mint, &token_out_program), false),
-                    AccountMeta::new(prop_amm_proceeds_vault, false),
-                    AccountMeta::new(
-                        ata(&prop_amm_proceeds_vault, &token_in_mint, &token_in_program),
-                        false,
-                    ),
-                    AccountMeta::new(prop_amm_sell_fee_vault, false),
-                    AccountMeta::new(
-                        ata(&prop_amm_sell_fee_vault, &token_in_mint, &token_in_program),
-                        false,
-                    ),
-                    AccountMeta::new_readonly(mint_authority, false),
-                    // BufferAccrualAccounts
-                    AccountMeta::new(buffer_state, false),
-                    AccountMeta::new(
-                        ata(&reserve_vault_authority, &onyc_mint, &onyc_program),
-                        false,
-                    ),
-                    AccountMeta::new(ata(&management_fee_vault, &onyc_mint, &onyc_program), false),
-                    AccountMeta::new(
-                        ata(&performance_fee_vault, &onyc_mint, &onyc_program),
-                        false,
-                    ),
-                    AccountMeta::new(market_stats, false),
-                    AccountMeta::new_readonly(excluded_balance, false),
-                    AccountMeta::new_readonly(SYSVAR_INSTRUCTIONS, false),
-                    AccountMeta::new(user, true),
-                    AccountMeta::new_readonly(ASSOCIATED_TOKEN_PROGRAM, false),
-                    AccountMeta::new_readonly(SYSTEM_PROGRAM, false),
-                    AccountMeta::new_readonly(state.main_offer, false),
-                    AccountMeta::new_readonly(
-                        ata(&offer_vault_authority, &onyc_mint, &onyc_program),
-                        false,
-                    ),
-                ];
-                (OPEN_SWAP_SELL_DISCRIMINATOR, accounts)
-            }
-        };
-
-        let mut data = Vec::with_capacity(24);
-        data.extend_from_slice(&discriminator);
-        data.extend_from_slice(&request.amount.to_le_bytes()); // amount
-        data.extend_from_slice(&0u64.to_le_bytes()); // minimum_out
-
-        Ok(Instruction {
-            program_id: ONRE_PROGRAM_ID,
-            accounts,
-            data,
-        })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::constants::{
-        ASSOCIATED_TOKEN_PROGRAM, OFFER_ACCOUNT_DISCRIMINATOR, SEED_MINT_AUTHORITY,
-        SEED_OFFER_VAULT_AUTHORITY, SEED_PERMISSIONLESS_AUTHORITY, SEED_STATE,
-        STATE_ACCOUNT_DISCRIMINATOR, SYSTEM_PROGRAM, TOKEN_PROGRAM,
-    };
-
-    #[test]
-    fn test_zero_input_quote() {
-        // Titan requires zero-input quotes to work
-        // This is a basic structural test
-        let request = QuoteRequest {
-            input_mint: Pubkey::new_unique(),
-            output_mint: Pubkey::new_unique(),
-            amount: 0,
-            swap_type: SwapType::ExactIn,
-        };
-
-        // Would need a properly initialized venue to test fully
-        // but demonstrates the interface
-        assert_eq!(request.amount, 0);
-    }
-
-    /// Builds a minimal v5 Offer account byte blob for the given mints
-    /// (allow_permissionless=1, enabled).
-    fn offer_bytes(token_in_mint: &Pubkey, token_out_mint: &Pubkey) -> Vec<u8> {
-        let mut data = vec![0u8; 8 + 600];
-        data[..8].copy_from_slice(&OFFER_ACCOUNT_DISCRIMINATOR);
-        data[8..40].copy_from_slice(token_in_mint.as_ref());
-        data[40..72].copy_from_slice(token_out_mint.as_ref());
-        data[8 + 468] = 1; // allow_permissionless
-        data
-    }
-
-    /// Builds a minimal v5 State byte blob (borsh layout).
-    fn state_bytes(boss: &Pubkey, main_offer: &Pubkey) -> Vec<u8> {
-        let mut data = vec![0u8; 8 + 938];
-        data[..8].copy_from_slice(&STATE_ACCOUNT_DISCRIMINATOR);
-        data[8..40].copy_from_slice(boss.as_ref());
-        data[8 + 850..8 + 882].copy_from_slice(main_offer.as_ref());
-        data
-    }
-
-    fn test_venue(token_in_mint: Pubkey, token_out_mint: Pubkey) -> OnreVenue {
-        let (offer_pda, _) = Pubkey::find_program_address(
-            &[b"offer", token_in_mint.as_ref(), token_out_mint.as_ref()],
-            &ONRE_PROGRAM_ID,
-        );
-        let account = solana_account::Account {
-            lamports: 1,
-            data: offer_bytes(&token_in_mint, &token_out_mint),
-            owner: ONRE_PROGRAM_ID,
-            executable: false,
-            rent_epoch: 0,
-        };
-        let mut venue = OnreVenue::from_account(&offer_pda, &account).unwrap();
-        venue.state = Some(
-            crate::state::State::load(&state_bytes(&Pubkey::new_unique(), &offer_pda)).unwrap(),
-        );
-        venue.token_info = vec![
-            TokenInfo {
-                pubkey: token_in_mint,
-                decimals: 6,
-                is_token_2022: false,
-                supply: 0,
-                transfer_fee: None,
-                maximum_fee: None,
-            },
-            TokenInfo {
-                pubkey: token_out_mint,
-                decimals: 9,
-                is_token_2022: false,
-                supply: 0,
-                transfer_fee: None,
-                maximum_fee: None,
-            },
-        ];
-        venue.initialized = true;
-        venue
-    }
-
-    #[test]
-    fn test_quote_surfaces_disabled_offer_as_no_liquidity() {
-        let token_in_mint = Pubkey::new_unique();
-        let token_out_mint = Pubkey::new_unique();
-        let mut venue = test_venue(token_in_mint, token_out_mint);
-
-        // Flip the v5 disabled byte on the offer
-        let mut data = offer_bytes(&token_in_mint, &token_out_mint);
-        data[8 + 469] = 1;
-        venue.offer = Offer::load(&data).unwrap();
-
-        assert_eq!(venue.status(), VenueStatus::OfferDisabled);
-
-        let quote = venue
-            .quote(QuoteRequest {
-                input_mint: token_in_mint,
-                output_mint: token_out_mint,
-                amount: 1_000_000,
-                swap_type: SwapType::ExactIn,
-            })
-            .unwrap();
-        assert!(quote.not_enough_liquidity);
-        assert_eq!(quote.expected_output, 0);
-    }
-
-    #[test]
-    fn test_status_reports_kill_switch() {
-        let token_in_mint = Pubkey::new_unique();
-        let token_out_mint = Pubkey::new_unique();
-        let mut venue = test_venue(token_in_mint, token_out_mint);
-
-        let mut data = state_bytes(&Pubkey::new_unique(), &venue.offer_key);
-        data[72] = 1; // is_killed
-        venue.state = Some(State::load(&data).unwrap());
-
-        assert_eq!(venue.status(), VenueStatus::KillSwitchActive);
-    }
-
-    #[test]
-    fn test_status_active_when_enabled_and_not_killed() {
-        let venue = test_venue(Pubkey::new_unique(), Pubkey::new_unique());
-        assert_eq!(venue.status(), VenueStatus::Active);
-    }
-
-    #[test]
-    fn test_v2_swap_instruction_data_layout_buy() {
-        let venue = test_venue(Pubkey::new_unique(), Pubkey::new_unique());
-        let user = Pubkey::new_unique();
-
-        let ix = venue
-            .generate_swap_instruction_v2(
-                QuoteRequest {
-                    input_mint: venue.offer.token_in_mint,
-                    output_mint: venue.offer.token_out_mint,
-                    amount: 1_000_100,
-                    swap_type: SwapType::ExactIn,
-                },
-                user,
-            )
-            .unwrap();
-
-        assert_eq!(ix.program_id, ONRE_PROGRAM_ID);
-        let mut expected = OPEN_SWAP_BUY_DISCRIMINATOR.to_vec();
-        expected.extend_from_slice(&1_000_100u64.to_le_bytes());
-        expected.extend_from_slice(&0u64.to_le_bytes());
-        assert_eq!(ix.data, expected);
-    }
-
-    #[test]
-    fn test_v2_swap_instruction_data_layout_sell() {
-        let venue = test_venue(Pubkey::new_unique(), Pubkey::new_unique());
-        let user = Pubkey::new_unique();
-
-        let ix = venue
-            .generate_swap_instruction_v2(
-                QuoteRequest {
-                    input_mint: venue.offer.token_out_mint,
-                    output_mint: venue.offer.token_in_mint,
-                    amount: 500_000,
-                    swap_type: SwapType::ExactIn,
-                },
-                user,
-            )
-            .unwrap();
-
-        assert_eq!(ix.program_id, ONRE_PROGRAM_ID);
-        let mut expected = OPEN_SWAP_SELL_DISCRIMINATOR.to_vec();
-        expected.extend_from_slice(&500_000u64.to_le_bytes());
-        expected.extend_from_slice(&0u64.to_le_bytes());
-        assert_eq!(ix.data, expected);
-    }
-
-    #[test]
-    fn test_v2_buy_instruction_account_list() {
-        let token_in_mint = Pubkey::new_unique();
-        let token_out_mint = Pubkey::new_unique();
-        let venue = test_venue(token_in_mint, token_out_mint);
-        let user = Pubkey::new_unique();
-
-        let ix = venue
-            .generate_swap_instruction_v2(
-                QuoteRequest {
-                    input_mint: token_in_mint,
-                    output_mint: token_out_mint,
-                    amount: 5,
-                    swap_type: SwapType::ExactIn,
-                },
-                user,
-            )
-            .unwrap();
-
-        assert_eq!(ix.accounts.len(), 34);
-
-        let pda = |seeds: &[&[u8]]| Pubkey::find_program_address(seeds, &ONRE_PROGRAM_ID).0;
-        let ata = |owner: &Pubkey, mint: &Pubkey| {
-            get_associated_token_address_with_program_id(owner, mint, &TOKEN_PROGRAM)
-        };
-
-        let offer_pda = pda(&[b"offer", token_in_mint.as_ref(), token_out_mint.as_ref()]);
-        let pair_state = pda(&[b"prop_amm_pair", offer_pda.as_ref()]);
-        let redemption_offer = pda(&[
-            b"redemption_offer",
-            token_out_mint.as_ref(),
-            token_in_mint.as_ref(),
-        ]);
-        let state_pda = pda(&[b"state"]);
-        let vault_authority = pda(&[b"offer_vault_authority"]);
-        let redemption_vault_authority = pda(&[b"redemption_offer_vault_authority"]);
-        let proceeds_vault = pda(&[b"configurable_vault", b"prop_amm_proceeds"]);
-        let buy_fee_vault = pda(&[b"configurable_vault", b"prop_amm_buy_fee"]);
-        let permissionless_authority = pda(&[b"permissionless-1"]);
-        let mint_authority = pda(&[b"mint_authority"]);
-        let buffer_state = pda(&[b"buffer_state"]);
-        let reserve_vault_authority = pda(&[b"reserve_vault_authority"]);
-        let management_fee_vault = pda(&[b"configurable_vault", b"management_fee"]);
-        let performance_fee_vault = pda(&[b"configurable_vault", b"performance_fee"]);
-        let market_stats = pda(&[b"market_stats"]);
-        let excluded_balance = pda(&[b"circ_supply_excl_balance"]);
-
-        let expected: Vec<(Pubkey, bool, bool)> = vec![
-            (offer_pda, true, false),
-            (pair_state, true, false),
-            (redemption_offer, false, false),
-            (state_pda, false, false),
-            (vault_authority, false, false),
-            (redemption_vault_authority, false, false),
-            (ata(&vault_authority, &token_in_mint), true, false),
-            (ata(&vault_authority, &token_out_mint), true, false),
-            (
-                ata(&redemption_vault_authority, &token_in_mint),
-                true,
-                false,
-            ),
-            (token_in_mint, true, false),
-            (TOKEN_PROGRAM, false, false),
-            (token_out_mint, true, false),
-            (TOKEN_PROGRAM, false, false),
-            (ata(&user, &token_in_mint), true, false),
-            (ata(&user, &token_out_mint), true, false),
-            (proceeds_vault, true, false),
-            (ata(&proceeds_vault, &token_in_mint), true, false),
-            (buy_fee_vault, true, false),
-            (ata(&buy_fee_vault, &token_in_mint), true, false),
-            (permissionless_authority, false, false),
-            (ata(&permissionless_authority, &token_in_mint), true, false),
-            (ata(&permissionless_authority, &token_out_mint), true, false),
-            (mint_authority, false, false),
-            (buffer_state, true, false),
-            (ata(&reserve_vault_authority, &token_out_mint), true, false),
-            (ata(&management_fee_vault, &token_out_mint), true, false),
-            (ata(&performance_fee_vault, &token_out_mint), true, false),
-            (market_stats, true, false),
-            (excluded_balance, false, false),
-            (SYSVAR_INSTRUCTIONS, false, false),
-            (user, true, true),
-            (ASSOCIATED_TOKEN_PROGRAM, false, false),
-            (SYSTEM_PROGRAM, false, false),
-            (offer_pda, false, false),
-        ];
-
-        for (i, (key, writable, signer)) in expected.iter().enumerate() {
-            assert_eq!(
-                ix.accounts[i].pubkey, *key,
-                "buy account {} pubkey mismatch",
-                i
-            );
-            assert_eq!(
-                ix.accounts[i].is_writable, *writable,
-                "buy account {} writable mismatch",
-                i
-            );
-            assert_eq!(
-                ix.accounts[i].is_signer, *signer,
-                "buy account {} signer mismatch",
-                i
-            );
-        }
-    }
-
-    #[test]
-    fn test_v2_sell_instruction_account_list() {
-        let token_in_mint = Pubkey::new_unique();
-        let token_out_mint = Pubkey::new_unique();
-        let venue = test_venue(token_in_mint, token_out_mint);
-        let user = Pubkey::new_unique();
-
-        // Sell: input is token_out (ONyc), output is token_in (asset)
-        let ix = venue
-            .generate_swap_instruction_v2(
-                QuoteRequest {
-                    input_mint: token_out_mint,
-                    output_mint: token_in_mint,
-                    amount: 5,
-                    swap_type: SwapType::ExactIn,
-                },
-                user,
-            )
-            .unwrap();
-
-        assert_eq!(ix.accounts.len(), 31);
-
-        let pda = |seeds: &[&[u8]]| Pubkey::find_program_address(seeds, &ONRE_PROGRAM_ID).0;
-        let ata = |owner: &Pubkey, mint: &Pubkey| {
-            get_associated_token_address_with_program_id(owner, mint, &TOKEN_PROGRAM)
-        };
-
-        let offer_pda = pda(&[b"offer", token_in_mint.as_ref(), token_out_mint.as_ref()]);
-        let pair_state = pda(&[b"prop_amm_pair", offer_pda.as_ref()]);
-        let redemption_offer = pda(&[
-            b"redemption_offer",
-            token_out_mint.as_ref(),
-            token_in_mint.as_ref(),
-        ]);
-        let state_pda = pda(&[b"state"]);
-        let vault_authority = pda(&[b"offer_vault_authority"]);
-        let redemption_vault_authority = pda(&[b"redemption_offer_vault_authority"]);
-        let proceeds_vault = pda(&[b"configurable_vault", b"prop_amm_proceeds"]);
-        let sell_fee_vault = pda(&[b"configurable_vault", b"prop_amm_sell_fee"]);
-        let mint_authority = pda(&[b"mint_authority"]);
-        let buffer_state = pda(&[b"buffer_state"]);
-        let reserve_vault_authority = pda(&[b"reserve_vault_authority"]);
-        let management_fee_vault = pda(&[b"configurable_vault", b"management_fee"]);
-        let performance_fee_vault = pda(&[b"configurable_vault", b"performance_fee"]);
-        let market_stats = pda(&[b"market_stats"]);
-        let excluded_balance = pda(&[b"circ_supply_excl_balance"]);
-
-        // For sell: token_in = ONyc (token_out_mint), token_out = asset (token_in_mint)
-        let sell_token_in = token_out_mint;
-        let sell_token_out = token_in_mint;
-
-        let expected: Vec<(Pubkey, bool, bool)> = vec![
-            (offer_pda, true, false),
-            (pair_state, true, false),
-            (redemption_offer, false, false),
-            (state_pda, false, false),
-            (vault_authority, false, false),
-            (redemption_vault_authority, false, false),
-            (
-                ata(&redemption_vault_authority, &sell_token_in),
-                true,
-                false,
-            ),
-            (
-                ata(&redemption_vault_authority, &sell_token_out),
-                true,
-                false,
-            ),
-            (sell_token_in, true, false),
-            (TOKEN_PROGRAM, false, false),
-            (sell_token_out, true, false),
-            (TOKEN_PROGRAM, false, false),
-            (ata(&user, &sell_token_in), true, false),
-            (ata(&user, &sell_token_out), true, false),
-            (proceeds_vault, true, false),
-            (ata(&proceeds_vault, &sell_token_in), true, false),
-            (sell_fee_vault, true, false),
-            (ata(&sell_fee_vault, &sell_token_in), true, false),
-            (mint_authority, false, false),
-            (buffer_state, true, false),
-            (ata(&reserve_vault_authority, &sell_token_in), true, false),
-            (ata(&management_fee_vault, &sell_token_in), true, false),
-            (ata(&performance_fee_vault, &sell_token_in), true, false),
-            (market_stats, true, false),
-            (excluded_balance, false, false),
-            (SYSVAR_INSTRUCTIONS, false, false),
-            (user, true, true),
-            (ASSOCIATED_TOKEN_PROGRAM, false, false),
-            (SYSTEM_PROGRAM, false, false),
-            (offer_pda, false, false),
-            (ata(&vault_authority, &sell_token_in), false, false),
-        ];
-
-        for (i, (key, writable, signer)) in expected.iter().enumerate() {
-            assert_eq!(
-                ix.accounts[i].pubkey, *key,
-                "sell account {} pubkey mismatch",
-                i
-            );
-            assert_eq!(
-                ix.accounts[i].is_writable, *writable,
-                "sell account {} writable mismatch",
-                i
-            );
-            assert_eq!(
-                ix.accounts[i].is_signer, *signer,
-                "sell account {} signer mismatch",
-                i
-            );
-        }
-    }
-
-    #[test]
-    fn test_pda_derivation() {
-        let (state_pda, _) = Pubkey::find_program_address(&[SEED_STATE], &ONRE_PROGRAM_ID);
-        println!("State PDA: {}", state_pda);
-
-        let (vault_auth, _) =
-            Pubkey::find_program_address(&[SEED_OFFER_VAULT_AUTHORITY], &ONRE_PROGRAM_ID);
-        println!("Vault Authority: {}", vault_auth);
-
-        let (permissionless_auth, _) =
-            Pubkey::find_program_address(&[SEED_PERMISSIONLESS_AUTHORITY], &ONRE_PROGRAM_ID);
-        println!("Permissionless Authority: {}", permissionless_auth);
-
-        let (mint_auth, _) = Pubkey::find_program_address(&[SEED_MINT_AUTHORITY], &ONRE_PROGRAM_ID);
-        println!("Mint Authority: {}", mint_auth);
     }
 }
