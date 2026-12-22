@@ -8,6 +8,11 @@ This crate builds the v5 instructions Titan needs to route users in both
 directions: USDG → ONyc through the Prop AMM buy path and ONyc -> USDG
 through the atomic Prop AMM sell path.
 
+It also supports the modular `take_offer` of program V6 (`OnreV6Venue`), which runs
+next to the v5 instructions and will replace them. See [V6 flow](#v6-flow-take_offer)
+and [What a partner needs to switch to V6](#what-a-partner-needs-to-switch-to-v6). V6
+is not live until OnRe upgrades the program and publishes the offer addresses.
+
 The local `TradingVenue` interface is an integration scaffold, not Titan's
 published production trait. The final adapter still needs to connect Titan's
 quote simulator/return-data boundary to the state deserialization and parameter
@@ -96,6 +101,7 @@ next trade. The two rules agree inside the stored epoch and once it has expired.
 | `pricing` | Vector selection, step price calculation, daily-compounded price growth, fee math |
 | `types` | `PriceVector`, `DampeningState`, `LiquidityParams` |
 | `hard_wall` | Public hard-wall building blocks: effective volume with fixed epoch boundaries, wall position, curve and cadence haircuts, cadence start shift |
+| `modular` | Program V6 `take_offer` quote: input fee, NAV conversion, TVL target, curve and cadence for both directions, BUFFER accrual |
 | `hard_wall_math` (private) | Dynamic wall position, redemption haircut, Q40 fixed-point exponentiation |
 | `constants` | `APR_SCALE`, `PRICE_DECIMALS`, `MAX_VECTORS`, `MAX_BASIS_POINTS`, `SECONDS_IN_DAY` |
 | `error` | `PricingError` enum |
@@ -114,6 +120,7 @@ and sell quotes (`onre_pricing::sell::calculate_amount_out`).
 | Legacy mint (deprecated) | `take_offer_permissionless` `[37, 190, 224, 77, 197, 39, 203, 230]` |
 | Buy (v5) | `open_swap_buy` `[143, 202, 194, 184, 129, 189, 219, 139]` |
 | Sell (v5) | `open_swap_sell` `[93, 206, 188, 72, 45, 138, 181, 71]` |
+| Buy and sell (V6) | `take_offer` `[128, 156, 242, 207, 237, 192, 103, 240]` |
 
 ## v5 Flows
 
@@ -169,6 +176,130 @@ failures classify via `classify_program_error` (6024 kill switch, 6112 offer
 disabled, 6113 redemption offer disabled, 6025 permissionless not allowed)
 so integrators can surface them as expected states instead of generic errors.
 
+## V6 flow (`take_offer`)
+
+Program V6 replaces the pair-level v5 instructions with one instruction for both
+directions. Each direction is an on-chain `OfferConfig` that references a Pricer, a
+Quoter with its pressure state, a FeeConfig and vaults. OnRe can replace any of these
+without changing the offer's address.
+
+```rust
+use onre_titan::OnreV6Venue;
+use onre_titan::trading_venue::FromAccount;
+
+// The two OfferConfig addresses come from OnRe.
+let mut venue = OnreV6Venue::from_account(&buy_offer, &buy_account)?;
+venue.add_offer(&sell_offer, &sell_account)?;
+venue.update_state(&cache).await?;
+
+let quote = venue.quote(request.clone())?;
+// Apply your slippage to the quote, and expire the transaction in 60 seconds.
+let ix = venue.generate_swap_instruction(request, user, minimum_amount_out, now + 60)?;
+```
+
+`OnreVenue` (v5) is unchanged. Create both venues to route through both systems; each
+has its own liquidity and pressure.
+
+### Instruction
+
+Data is 33 bytes: `discriminator(8) + gross_input_amount(u64) + minimum_amount_out(u64)
++ deadline(u64) + approval_message(0)`.
+
+- **`minimum_amount_out`** is checked against the exact amount the user receives. The
+  builder rejects zero.
+- **`deadline`** is a unix time in seconds, compared with the cluster clock. The swap
+  still executes in that second and fails with `Expired` (6007) after it. `u64::MAX`
+  disables it.
+- **`approval_message`** is always `None`. Only permissioned offers use approvals, and
+  a permissionless offer rejects one (6145). No Ed25519 instruction is needed, so the
+  swap also works through CPI. The venue refuses permissioned, whitelisted and worker
+  offers with `PermissionlessNotAllowed`.
+
+There are always 44 accounts and no remaining accounts. `user` (30) is the only signer.
+It is writable because it pays rent for any missing token account, including OnRe's
+own on first use. `W` marks writable accounts; an omitted account is the read-only
+program ID.
+
+| # | Account | |
+|---|---------|---|
+| 1-7 | `offer_config`, `managed_token`, `pricer`, `quoter`, `fee_config`, `proceeds_vault`, `fee_vault` | |
+| 8-9 | `token_in_mint`, `token_out_mint` | W |
+| 10-11 | `user_token_in`, `user_token_out` | W |
+| 12 | `proceeds_token_in`: buys only, omitted for sells | W |
+| 13 | `fee_token_in` | W |
+| 14-15 | `mint_authority`, `state` | |
+| 16 | `buffer_state` (per mint) | W |
+| 17 | `buffer_pricer`: the canonical USD Pricer | |
+| 18-19 | `market_stats`, `legacy_market_stats` | W |
+| 20 | `supply_exclusions` | |
+| 21-23 | per-mint BUFFER reserve, management and performance ATAs | W |
+| 24 | `mint_multisig`: omitted unless configured | |
+| 25-28 | `legacy_buffer_state` and its reserve, management and performance ATAs | W |
+| 29 | `instructions_sysvar` | |
+| 30 | `user` | W, signer |
+| 31-34 | input token program, output token program, ATA program, system program | |
+| 35 | `prop_amm_state` | W |
+| 36-37 | `source_vault`, `source_token_out` (W): sells, and buys paid from inventory | |
+| 38-39 | `destination_vault`, `destination_token_in` (W): buys, and sells kept in custody | |
+| 40-41 | `haircut_vault`, `haircut_token_in` (W): sells without a destination | |
+| 42 | `permissionless_authority` | |
+| 43-44 | `permissionless_token_in`, `permissionless_token_out` | W |
+
+### Quotes
+
+`quote()` prices with the local clock, `quote_at()` with a time you supply, such as the
+cluster clock. The result equals the on-chain output to the last unit if no other trade,
+refresh or price step comes first.
+
+- `not_enough_liquidity` is set when the direction is not `Active`, and when the amount
+  exceeds the vault, the point where the haircut reaches 100%, or OnRe's mint caps.
+- A positive amount that quotes zero without the flag is too small to pay out, since
+  fees have a minimum. Sending it fails.
+
+### Emergency states
+
+`status(&input_mint, &output_mint)` returns a `ModularStatus` for that direction: kill
+switch, a disabled offer, managed token, Pricer, Quoter or FeeConfig, or a setup the
+program would reject. Only `Active` is quotable. `classify_modular_program_error` maps
+on-chain failures to a `ModularFailure`. For `StaleAccounts`, refresh the venue and
+rebuild the instruction. `classify_program_error` keeps its v5 meaning.
+
+## What a partner needs to switch to V6
+
+1. **Offer addresses.** Get the buy and sell `OfferConfig` addresses from OnRe. Their
+   instance IDs are OnRe's choice, so they cannot be derived from the mints alone.
+2. **Instruction.** Use `OnreV6Venue` and `take_offer` for both directions, with a
+   minimum output and a deadline.
+3. **Accounts to watch.** Subscribe to `get_required_pubkeys_for_update()` and call
+   `update_state` when any of them changes. Ask for the keys again after every update:
+   if OnRe replaced a component that the cache does not hold, the update fails with
+   `NoAccountFound` once and the new keys are then listed.
+4. **Lookup table.** A versioned transaction with an address lookup table is required.
+   The swap alone is about 1,400 bytes without one, above the 1,232-byte limit, and
+   about 360 bytes with every account except the user in a table. Only the user's two
+   token accounts change per user; the rest can be in one static table per direction.
+   The tests use up to 40 account locks (of 64).
+5. **Compute.** Swaps in the tests used about 190,000 to 325,000 units, depending on
+   the mints and on token accounts created on first use. Start with a 400,000 limit.
+6. **Quote differences from v5.**
+   - Buys now take the curve and cadence haircut too, so large or repeated buys get a
+     worse price than NAV. In v5 only sells did.
+   - Buys need asset liquidity: the net input may not exceed the balance of the
+     offer's destination vault, and an empty vault stops buys.
+   - Volume epochs have fixed boundaries and are tracked per direction.
+   - Fees are the larger of a percentage and a minimum, in the input token.
+   - v5 and V6 prices can differ while both are live.
+7. **OnRe's switch from the legacy BUFFER** needs nothing from you: the instruction
+   always carries both account sets, and `update_state` follows the change. If OnRe
+   later mints through a multisig, swaps built before the next refresh fail with
+   `StaleAccounts`.
+
+Before the route is live, OnRe must upgrade the program, register ONyc with its Pricer,
+supply exclusions and market stats, make the program the mint authority, create
+permissionless instant Prop AMM offers for both directions, enable them and fund the
+liquidity vault. `ModularStatus::Active` and a nonzero quote in both directions confirm
+most of this; finish with a small swap each way.
+
 ## Fees and liquidity
 
 - The OnRe contract charges 20 bps for the RFQ liquidity layer.
@@ -193,6 +324,10 @@ locally built v5 program. Build it first:
 ```bash
 cd ../onre-sol && git checkout master && anchor build
 ```
+
+`tests/v6_integration.rs` needs a program V6 build, which also passes the v5 tests. On a
+machine with several `rustup` installations, `anchor build` can fail on the toolchain
+name; put `~/.cargo/bin` first in `PATH`.
 
 The binary is loaded from `../onre-sol/target/deploy/onreapp.so` by default;
 override with `ONREAPP_SO_PATH`. LiteSVM 0.18 loads both SBPF v3 (current builds)
