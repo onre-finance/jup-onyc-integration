@@ -436,13 +436,13 @@ fn preview_current_sell_trade_count(
     Ok(dampening.sell_trade_count)
 }
 
-fn calculate_tvl(price: u64, supply: u64) -> Result<u64, PricingError> {
+pub(crate) fn calculate_tvl(price: u64, supply: u64) -> Result<u64, PricingError> {
     (supply as u128 * price as u128 / 10u128.pow(PRICE_DECIMALS as u32))
         .try_into()
         .map_err(|_| PricingError::MathOverflow)
 }
 
-fn calculate_liquidity_cap(
+pub(crate) fn calculate_liquidity_cap(
     liquidity: u64,
     tvl: u64,
     target_bps: u16,

@@ -1,4 +1,4 @@
-//! LiteSVM harness for the program V6 modular offers.
+//! LiteSVM harness for the modular offers.
 //!
 //! Starts from the legacy state in `program` and applies OnRe's transition steps
 //! (onre-sol `docs/MODULAR_TRANSITION_CHECKLIST.md`) with the program's own admin
@@ -9,9 +9,9 @@ pub use program::*;
 
 use litesvm::types::{FailedTransactionMetadata, TransactionMetadata};
 use onre_titan::constants::*;
-use onre_titan::errors::{classify_modular_program_error, ModularFailure};
-use onre_titan::trading_venue::{FromAccount, QuoteRequest, QuoteResult, SwapType};
-use onre_titan::OnreV6Venue;
+use onre_titan::errors::{classify_program_error, ExpectedFailure};
+use onre_titan::trading_venue::{FromAccount, QuoteRequest, QuoteResult, SwapType, VenueStatus};
+use onre_titan::OnreVenue;
 use solana_account::Account;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
@@ -36,15 +36,13 @@ const FEE: u8 = 0;
 const PROCEEDS: u8 = 1;
 const LIQUIDITY: u8 = 2;
 const HAIRCUT: u8 = 4;
-const NAV: u8 = 0;
-const PROP_AMM: u8 = 1;
+pub const NAV: u8 = 0;
+pub const PROP_AMM: u8 = 1;
 const PERMISSIONLESS: u8 = 1;
 const INSTANT: u8 = 0;
 
 /// Instance ID of both OfferConfigs. Chosen by OnRe, so nothing may assume zero.
 const OFFER_INSTANCE: u64 = 7;
-/// Instance ID of the NAV OfferConfigs.
-const NAV_OFFER_INSTANCE: u64 = 8;
 
 pub fn vault(kind: u8, instance: u64) -> Pubkey {
     pda(&[b"vault", &[kind], &instance.to_le_bytes()])
@@ -52,17 +50,18 @@ pub fn vault(kind: u8, instance: u64) -> Pubkey {
 pub fn liquidity_vault() -> Pubkey {
     vault(LIQUIDITY, 0)
 }
-fn fee_config(instance: u64) -> Pubkey {
+/// ONyc custody, used when `Setup::onyc_inventory` is set
+pub fn onyc_vault() -> Pubkey {
+    vault(LIQUIDITY, 1)
+}
+pub fn fee_config(instance: u64) -> Pubkey {
     pda(&[b"fee_config", &instance.to_le_bytes()])
 }
-fn quoter() -> Pubkey {
-    pda(&[b"quoter", &[PROP_AMM], &0u64.to_le_bytes()])
-}
-pub fn nav_quoter() -> Pubkey {
-    pda(&[b"quoter", &[NAV], &0u64.to_le_bytes()])
+pub fn quoter(kind: u8) -> Pubkey {
+    pda(&[b"quoter", &[kind], &0u64.to_le_bytes()])
 }
 pub fn prop_amm_state() -> Pubkey {
-    pda(&[b"prop_amm", quoter().as_ref()])
+    pda(&[b"prop_amm", quoter(PROP_AMM).as_ref()])
 }
 
 #[derive(Copy, Clone)]
@@ -74,9 +73,11 @@ pub struct Setup {
     pub refill_target_bps: u16,
     pub hard_wall_target_bps: u16,
     pub wall_sensitivity: u32,
-    /// Buys pay out of, and sells deposit into, an ONyc vault instead of minting and
-    /// burning
+    /// Balance of an ONyc vault that buys pay out of and sells deposit into, instead of
+    /// minting and burning
     pub onyc_inventory: Option<u64>,
+    /// Volume epoch in seconds
+    pub epoch: i64,
     /// Initialize the legacy BUFFER, as on mainnet
     pub buffer: bool,
 }
@@ -90,6 +91,7 @@ impl Default for Setup {
             hard_wall_target_bps: 1_000,
             wall_sensitivity: 20_000,
             onyc_inventory: None,
+            epoch: DAY,
             buffer: true,
         }
     }
@@ -97,36 +99,37 @@ impl Default for Setup {
 
 #[derive(Copy, Clone, Debug)]
 pub enum Side {
+    /// Asset in, ONyc out, on a NAV offer
     Buy,
+    /// ONyc in, asset out, on a Prop AMM offer
     Sell,
 }
 
-/// Custody and pressure link of a NAV offer. Every part is optional for a buy.
-#[derive(Copy, Clone, Debug, Default)]
-pub struct Nav {
-    /// Records its trades in the pair's Prop AMM state
+/// The components of an offer that tests vary.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Components {
+    pub quoter: u8,
+    /// Records its trades in the pair's Prop AMM state; optional for NAV
     pub linked: bool,
+    pub pricer: u64,
+    pub fee: u64,
     pub source: Option<Pubkey>,
     pub destination: Option<Pubkey>,
 }
 
-pub struct V6 {
+pub struct Fixture {
     pub ctx: MintOfferCtx,
     pub asset: Pubkey,
     pub asset_program: Pubkey,
-    pub buy_offer: Pubkey,
-    pub sell_offer: Pubkey,
     /// Largest transaction sent and its account count, with a lookup table
     pub largest_tx: (usize, usize),
     pub most_compute: u64,
-    /// The offers' Pricer; the canonical one unless a test selects another
-    offer_pricer: u64,
-    /// Which offers, by `Side`, are NAV offers instead of Prop AMM ones
-    nav: [Option<Nav>; 2],
+    /// Current components, by `Side`
+    pub offers: [Components; 2],
     setup: Setup,
 }
 
-impl V6 {
+impl Fixture {
     /// NAV starts at 1.05 and grows 10% a year in daily steps; TVL is about 106,000 USD.
     pub fn new(setup: Setup) -> Self {
         let mut ctx = setup_mint_offer_with_pricing(1_050_000_000, 100_000);
@@ -139,24 +142,38 @@ impl V6 {
         create_token_account(&mut ctx.svm, &ctx.onyc_mint.clone(), &user, 100_000 * ONYC);
 
         let (asset, asset_program) = (ctx.usdc_mint, TOKEN_PROGRAM);
-        let mut f = V6 {
+        let inventory = setup.onyc_inventory.map(|_| onyc_vault());
+        let mut f = Fixture {
             ctx,
             asset,
             asset_program,
-            buy_offer: Pubkey::default(),
-            sell_offer: Pubkey::default(),
             largest_tx: (0, 0),
             most_compute: 0,
-            offer_pricer: 0,
-            nav: [None; 2],
+            offers: [
+                // Refills the vault that pays the sells, and relieves their pressure.
+                Components {
+                    quoter: NAV,
+                    linked: true,
+                    pricer: 0,
+                    fee: 0,
+                    source: inventory,
+                    destination: Some(liquidity_vault()),
+                },
+                Components {
+                    quoter: PROP_AMM,
+                    linked: true,
+                    pricer: 0,
+                    fee: 1,
+                    source: Some(liquidity_vault()),
+                    destination: inventory,
+                },
+            ],
             setup,
         };
         if setup.asset_2022 {
             f.create_asset_2022();
         }
         let asset = f.asset;
-        f.buy_offer = f.offer_address(Side::Buy, OFFER_INSTANCE);
-        f.sell_offer = f.offer_address(Side::Sell, OFFER_INSTANCE);
 
         f.transfer_mint_authority();
         if setup.buffer {
@@ -231,24 +248,23 @@ impl V6 {
 
     // ---- integrator side ----
 
-    pub fn unloaded_venue(&self) -> OnreV6Venue {
-        let account = |key: &Pubkey| self.ctx.svm.get_account(key).unwrap();
-        let mut venue = OnreV6Venue::from_account(&self.buy_offer, &account(&self.buy_offer))
-            .expect("buy offer");
-        venue
-            .add_offer(&self.sell_offer, &account(&self.sell_offer))
-            .expect("sell offer");
-        venue
+    pub fn unloaded_venue(&self, side: Side) -> OnreVenue {
+        let key = self.offer(side);
+        OnreVenue::from_account(&key, &self.ctx.svm.get_account(&key).unwrap()).expect("offer")
     }
 
-    pub fn venue(&self) -> OnreV6Venue {
-        let mut venue = self.unloaded_venue();
+    pub fn venue(&self, side: Side) -> OnreVenue {
+        let mut venue = self.unloaded_venue(side);
         self.refresh(&mut venue).expect("update_state");
         venue
     }
 
+    pub fn status(&self, side: Side) -> VenueStatus {
+        self.venue(side).status().unwrap()
+    }
+
     /// Updates `venue` with only the accounts it asks for.
-    pub fn refresh(&self, venue: &mut OnreV6Venue) -> Result<(), onre_titan::errors::OnreError> {
+    pub fn refresh(&self, venue: &mut OnreVenue) -> Result<(), onre_titan::errors::OnreError> {
         let keys = venue.get_required_pubkeys_for_update();
         let cache = SnapshotCache::from_svm(&self.ctx.svm, &keys);
         tokio::runtime::Builder::new_current_thread()
@@ -268,13 +284,13 @@ impl V6 {
     }
 
     pub fn quote(&self, side: Side, amount: u64) -> QuoteResult {
-        self.venue()
+        self.venue(side)
             .quote_at(self.request(side, amount), self.now())
             .expect("quote")
     }
 
     pub fn swap_ix(&self, side: Side, amount: u64, minimum: u64) -> Instruction {
-        self.venue()
+        self.venue(side)
             .generate_swap_instruction(
                 self.request(side, amount),
                 self.ctx.user.pubkey(),
@@ -285,9 +301,9 @@ impl V6 {
     }
 
     /// Sends one instruction as the user and returns the output balance change.
-    pub fn execute(&mut self, side: Side, ix: Instruction) -> Result<u64, ModularFailure> {
+    pub fn execute(&mut self, side: Side, ix: Instruction) -> Result<u64, ExpectedFailure> {
         self.execute_raw(side, ix).map_err(|code| {
-            classify_modular_program_error(code).unwrap_or_else(|| panic!("unclassified {code}"))
+            classify_program_error(code).unwrap_or_else(|| panic!("unclassified {code}"))
         })
     }
 
@@ -337,7 +353,7 @@ impl V6 {
         self.send_admin(&[ix], "pause or resume");
     }
 
-    pub fn swap(&mut self, side: Side, amount: u64, min: u64) -> Result<u64, ModularFailure> {
+    pub fn swap(&mut self, side: Side, amount: u64, min: u64) -> Result<u64, ExpectedFailure> {
         let ix = self.swap_ix(side, amount, min);
         self.execute(side, ix)
     }
@@ -354,7 +370,7 @@ impl V6 {
         assert!(expected > 0, "{side:?} {amount} quoted zero");
         assert_eq!(
             self.swap(side, amount, expected + 1),
-            Err(ModularFailure::MinimumOutNotMet),
+            Err(ExpectedFailure::MinimumOutNotMet),
             "{side:?} {amount}"
         );
         assert_eq!(
@@ -488,12 +504,6 @@ impl V6 {
     pub fn supply_exclusions(&self) -> Pubkey {
         pda(&[b"supply_exclusions", self.onyc().as_ref()])
     }
-    pub fn fee_config_of(side: Side) -> Pubkey {
-        fee_config(side as u64)
-    }
-    pub fn quoter(&self) -> Pubkey {
-        quoter()
-    }
     pub fn managed_buffer(&self) -> Pubkey {
         pda(&[b"buffer", self.onyc().as_ref()])
     }
@@ -559,11 +569,7 @@ impl V6 {
     }
 
     /// Schedules a transfer fee on the Token-2022 asset.
-    pub fn set_asset_transfer_fee(&mut self, bps: u16) {
-        self.set_asset_transfer_fee_and_maximum(bps, 1_000);
-    }
-
-    pub fn set_asset_transfer_fee_and_maximum(&mut self, bps: u16, maximum: u64) {
+    pub fn set_asset_transfer_fee(&mut self, bps: u16, maximum: u64) {
         let ix = transfer_fee::instruction::set_transfer_fee(
             &TOKEN_22_PROGRAM,
             &self.asset,
@@ -598,7 +604,7 @@ impl V6 {
     fn transfer_mint_authority(&mut self) {
         // Fund inventory while the boss can still mint.
         if let Some(inventory) = self.setup.onyc_inventory {
-            self.fund(self.onyc(), vault(LIQUIDITY, 1), inventory);
+            self.fund(self.onyc(), onyc_vault(), inventory);
         }
         let accounts = vec![
             self.boss(),
@@ -648,10 +654,7 @@ impl V6 {
         let accounts = self.paid_by_boss(vec![r(onyc), w(managed)]);
         self.admin("register_managed_token", &[], accounts);
 
-        let mut args = 0u64.to_le_bytes().to_vec();
-        args.push(0); // USD
-        let accounts = self.paid_by_boss(vec![r(managed), w(pricer)]);
-        self.admin("create_pricer", &args, accounts);
+        self.create_pricer(0);
         let accounts = self.signed_by_boss(vec![w(pricer), r(self.ctx.offer_pda)]);
         self.admin("sync_onyc_pricer_from_main_offer", &[], accounts);
 
@@ -675,18 +678,20 @@ impl V6 {
     }
 
     fn create_components(&mut self) {
-        let mut args = vec![PROP_AMM];
-        args.extend_from_slice(&0u64.to_le_bytes());
-        let accounts = self.paid_by_boss(vec![w(quoter())]);
-        self.admin("create_quoter", &args, accounts);
+        for kind in [NAV, PROP_AMM] {
+            let mut args = vec![kind];
+            args.extend_from_slice(&0u64.to_le_bytes());
+            let accounts = self.paid_by_boss(vec![w(quoter(kind))]);
+            self.admin("create_quoter", &args, accounts);
+        }
 
-        let mut args = (DAY as u64).to_le_bytes().to_vec();
+        let mut args = self.setup.epoch.to_le_bytes().to_vec();
         for value in [25_000, 20, 10_000, self.setup.wall_sensitivity] {
             args.extend_from_slice(&value.to_le_bytes());
         }
         args.extend_from_slice(&700u16.to_le_bytes());
         let accounts = self.paid_by_boss(vec![
-            r(quoter()),
+            r(quoter(PROP_AMM)),
             r(self.managed_token()),
             r(self.asset),
             w(prop_amm_state()),
@@ -714,8 +719,8 @@ impl V6 {
             self.admin("create_vault_config", &args, accounts);
         }
         // Buy: 5 bps, at least 0.01 USD. Sell: 10 bps, at least 0.02 ONyc.
-        self.create_fee_config(Side::Buy as u64, 6, 5, USD / 100);
-        self.create_fee_config(Side::Sell as u64, 9, 10, ONYC / 50);
+        self.create_fee_config(0, 6, 5, USD / 100);
+        self.create_fee_config(1, 9, 10, ONYC / 50);
     }
 
     pub fn create_fee_config(&mut self, instance: u64, decimals: u8, bps: u16, minimum: u64) {
@@ -728,170 +733,72 @@ impl V6 {
     }
 
     /// Pricer, quoter, pressure, fee, proceeds and custody references of an offer.
-    fn component_accounts(&self, side: Side, fee_instance: u64) -> Vec<AccountMeta> {
-        if let Some(nav) = self.nav[side as usize] {
-            let optional = |key: Option<Pubkey>| r(key.unwrap_or(ONRE_PROGRAM_ID));
-            return vec![
-                r(self.pricer_instance(self.offer_pricer)),
-                r(nav_quoter()),
-                optional(nav.linked.then(prop_amm_state)),
-                r(fee_config(fee_instance)),
-                r(vault(PROCEEDS, 0)),
-                optional(nav.source),
-                optional(nav.destination),
-                optional(None), // only Prop AMM sells retain a haircut
-            ];
-        }
-        let inventory = self.setup.onyc_inventory.map(|_| vault(LIQUIDITY, 1));
-        self.components_with_custody(side, fee_instance, liquidity_vault(), inventory)
-    }
-
-    fn components_with_custody(
-        &self,
-        side: Side,
-        fee_instance: u64,
-        asset_vault: Pubkey,
-        onyc_vault: Option<Pubkey>,
-    ) -> Vec<AccountMeta> {
-        let (source, destination) = match side {
-            Side::Buy => (onyc_vault, Some(asset_vault)),
-            Side::Sell => (Some(asset_vault), onyc_vault),
-        };
-        let haircut = matches!(side, Side::Sell) && destination.is_none();
+    fn component_accounts(&self, side: Side) -> Vec<AccountMeta> {
+        let c = self.offers[side as usize];
         let optional = |key: Option<Pubkey>| r(key.unwrap_or(ONRE_PROGRAM_ID));
+        let haircut = matches!(side, Side::Sell) && c.quoter == PROP_AMM && c.destination.is_none();
         vec![
-            r(self.pricer_instance(self.offer_pricer)),
-            r(quoter()),
-            r(prop_amm_state()),
-            r(fee_config(fee_instance)),
+            r(self.pricer_instance(c.pricer)),
+            r(quoter(c.quoter)),
+            optional(c.linked.then(prop_amm_state)),
+            r(fee_config(c.fee)),
             r(vault(PROCEEDS, 0)),
-            optional(source),
-            optional(destination),
+            optional(c.source),
+            optional(c.destination),
             optional(haircut.then(|| vault(HAIRCUT, 0))),
         ]
     }
 
     fn create_offers(&mut self) {
         for side in [Side::Buy, Side::Sell] {
-            self.create_offer(side, OFFER_INSTANCE);
+            let (input, output) = self.mints(side);
+            let mut accounts = vec![
+                r(input),
+                r(output),
+                r(self.managed_token()),
+                r(pda(&[b"managed_token", self.asset.as_ref()])),
+            ];
+            accounts.extend(self.component_accounts(side));
+            accounts.push(w(self.offer(side)));
+            let mut args = OFFER_INSTANCE.to_le_bytes().to_vec();
+            args.extend([PERMISSIONLESS, INSTANT]);
+            let accounts = self.paid_by_boss(accounts);
+            self.admin("create_offer_config", &args, accounts);
         }
     }
 
-    fn create_offer(&mut self, side: Side, instance: u64) {
-        let (input, output) = self.mints(side);
-        let mut accounts = vec![
-            r(input),
-            r(output),
-            r(self.managed_token()),
-            r(pda(&[b"managed_token", self.asset.as_ref()])),
-        ];
-        accounts.extend(self.component_accounts(side, side as u64));
-        accounts.push(w(self.offer(side)));
-        let mut args = instance.to_le_bytes().to_vec();
-        args.extend([PERMISSIONLESS, INSTANT]);
-        let accounts = self.paid_by_boss(accounts);
-        self.admin("create_offer_config", &args, accounts);
-    }
-
-    fn offer_address(&self, side: Side, instance: u64) -> Pubkey {
+    pub fn offer(&self, side: Side) -> Pubkey {
         let (input, output) = self.mints(side);
         pda(&[
             b"offer_config",
             input.as_ref(),
             output.as_ref(),
-            &instance.to_le_bytes(),
+            &OFFER_INSTANCE.to_le_bytes(),
         ])
     }
 
-    fn create_nav_quoter(&mut self) {
-        if self.ctx.svm.get_account(&nav_quoter()).is_none() {
-            let mut args = vec![NAV];
-            args.extend_from_slice(&0u64.to_le_bytes());
-            let accounts = self.paid_by_boss(vec![w(nav_quoter())]);
-            self.admin("create_quoter", &args, accounts);
+    /// OnRe replaces components of an offer.
+    pub fn update_offer(&mut self, side: Side, change: impl FnOnce(&mut Components)) {
+        let before = self.offers[side as usize];
+        change(&mut self.offers[side as usize]);
+        if self.offers[side as usize] == before {
+            return; // The program rejects an update without a change.
         }
-    }
-
-    /// Creates a permissionless NAV offer and routes `side` through it. The Prop AMM
-    /// offer of that side stays on chain, unused.
-    pub fn use_nav_offer(&mut self, side: Side, nav: Nav) {
-        self.create_nav_quoter();
-        self.nav[side as usize] = Some(nav);
-        let offer = self.offer_address(side, NAV_OFFER_INSTANCE);
-        match side {
-            Side::Buy => self.buy_offer = offer,
-            Side::Sell => self.sell_offer = offer,
-        }
-        self.create_offer(side, NAV_OFFER_INSTANCE);
-    }
-
-    /// OnRe turns the current offer of `side` into a NAV offer, or changes its custody.
-    pub fn set_offer_nav(&mut self, side: Side, nav: Nav) {
-        self.create_nav_quoter();
-        self.nav[side as usize] = Some(nav);
-        self.set_offer_fee(side, side as u64);
-    }
-
-    /// OnRe attaches or detaches a NAV offer's pressure state.
-    pub fn set_nav_link(&mut self, side: Side, linked: bool) {
-        self.nav[side as usize]
-            .as_mut()
-            .expect("a NAV offer")
-            .linked = linked;
-        let state = if linked {
-            prop_amm_state()
-        } else {
-            ONRE_PROGRAM_ID
-        };
-        let accounts = self.signed_by_boss(vec![w(self.offer(side)), r(nav_quoter()), r(state)]);
-        self.admin("set_offer_pressure_state", &[], accounts);
-    }
-
-    pub fn offer(&self, side: Side) -> Pubkey {
-        match side {
-            Side::Buy => self.buy_offer,
-            Side::Sell => self.sell_offer,
-        }
-    }
-
-    /// OnRe replaces an offer's FeeConfig.
-    pub fn set_offer_fee(&mut self, side: Side, fee_instance: u64) {
         let mut accounts = vec![w(self.offer(side))];
-        accounts.extend(self.component_accounts(side, fee_instance));
+        accounts.extend(self.component_accounts(side));
         let accounts = self.signed_by_boss(accounts);
         self.admin("update_offer_config", &[], accounts);
     }
 
-    /// Points both offers at a new Pricer starting now, separate from the canonical one.
-    pub fn use_separate_pricer(&mut self, price: u64, apr: u64, step: u64) {
-        self.offer_pricer = 3;
-        let pricer = self.pricer_instance(3);
-        let mut args = 3u64.to_le_bytes().to_vec();
+    /// A second Pricer for ONyc, which is not the canonical one.
+    pub fn create_pricer(&mut self, instance: u64) {
+        let mut args = instance.to_le_bytes().to_vec();
         args.push(0); // USD
-        let accounts = self.paid_by_boss(vec![r(self.managed_token()), w(pricer)]);
+        let accounts = self.paid_by_boss(vec![
+            r(self.managed_token()),
+            w(self.pricer_instance(instance)),
+        ]);
         self.admin("create_pricer", &args, accounts);
-        let now = self.now();
-        let vector = [now, now, price, apr, step];
-        let args: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let accounts = self.signed_by_boss(vec![w(pricer)]);
-        self.admin("add_pricer_vector", &args, accounts);
-        for side in [Side::Buy, Side::Sell] {
-            self.set_offer_fee(side, side as u64);
-        }
-    }
-
-    /// OnRe replaces an offer's custody: `asset_vault` is a buy's destination and a
-    /// sell's source, `onyc_vault` the opposite role.
-    pub fn set_offer_custody(
-        &mut self,
-        side: Side,
-        asset_vault: Pubkey,
-        onyc_vault: Option<Pubkey>,
-    ) {
-        let mut accounts = vec![w(self.offer(side))];
-        accounts.extend(self.components_with_custody(side, side as u64, asset_vault, onyc_vault));
-        let accounts = self.signed_by_boss(accounts);
-        self.admin("update_offer_config", &[], accounts);
     }
 
     /// `set_<component>_enabled`, all of which take `[component, state, boss]`.
@@ -943,6 +850,18 @@ impl V6 {
         self.admin("switch_onyc_buffer_to_per_mint", &[], accounts);
     }
 
+    /// Returns ONyc's mint authority from the program to the boss.
+    pub fn take_back_mint_authority(&mut self) {
+        let accounts = vec![
+            self.boss(),
+            r(pda(&[b"state"])),
+            w(self.onyc()),
+            r(pda(&[b"mint_authority"])),
+            r(TOKEN_PROGRAM),
+        ];
+        self.admin("transfer_mint_authority_to_boss", &[], accounts);
+    }
+
     /// Hands ONyc's mint authority to a 1-of-2 SPL multisig that includes the program.
     pub fn enable_mint_multisig(&mut self) -> Pubkey {
         let (onyc, boss) = (self.onyc(), self.ctx.payer.pubkey());
@@ -970,14 +889,7 @@ impl V6 {
         .unwrap();
         self.send_admin(&[ix], "initialize_multisig2");
 
-        let accounts = vec![
-            self.boss(),
-            r(pda(&[b"state"])),
-            w(onyc),
-            r(authority),
-            r(TOKEN_PROGRAM),
-        ];
-        self.admin("transfer_mint_authority_to_boss", &[], accounts);
+        self.take_back_mint_authority();
         let ix = spl_token_2022::instruction::set_authority(
             &TOKEN_PROGRAM,
             &onyc,

@@ -18,24 +18,6 @@ pub enum OnreError {
     #[error("Invalid mint: {0}")]
     InvalidMint(Pubkey),
 
-    #[error("No active pricing vector")]
-    NoActiveVector,
-
-    #[error("Math overflow")]
-    MathOverflow,
-
-    #[error("Zero price not allowed")]
-    ZeroPriceNotAllowed,
-
-    #[error("Zero price fix duration not allowed")]
-    ZeroPriceFixDurationNotAllowed,
-
-    #[error("Decimals exceed max {max}, was {was}")]
-    DecimalsExceedMax { max: u8, was: u8 },
-
-    #[error(transparent)]
-    CalculationError(onre_pricing::PricingError),
-
     #[error("Exact Out swap type is not supported")]
     ExactOutNotSupported,
 
@@ -55,20 +37,17 @@ pub enum OnreError {
         actual: Pubkey,
     },
 
-    #[error("Invalid PDA: expected {expected}, got {actual}")]
-    InvalidPda { expected: Pubkey, actual: Pubkey },
-
     #[error("A positive input quote must have a non-zero minimum output")]
     InvalidMinimumOut,
 }
 
-/// Why the program V6 `take_offer` rejected a router swap.
+/// Why `take_offer` rejected a router swap.
 ///
 /// Integrators should not retry the same transaction for any of these: each needs
 /// refreshed accounts, a new quote, or a change on OnRe's side.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum ModularFailure {
+pub enum ExpectedFailure {
     /// 6024: global kill switch is on. Stop routing.
     KillSwitchActivated,
     /// 6138: the offer, managed token, Pricer, Quoter or FeeConfig is disabled. Stop
@@ -95,54 +74,35 @@ pub enum ModularFailure {
     /// 6001, 6002: the managed token's supply or per-mint cap.
     MintLimitExceeded,
     /// The accounts no longer match the on-chain configuration. Refresh the venue and
-    /// rebuild the instruction. Check its status as well: a disabled canonical Pricer
-    /// also reports this (6140), and a rebuilt instruction then fails the same way.
+    /// rebuild the instruction.
     StaleAccounts,
 }
 
-/// Maps a program V6 `take_offer` custom error code. Returns `None` for codes that
+/// Maps a `take_offer` custom error code. Returns `None` for codes that
 /// should be treated as generic failures.
-pub fn classify_modular_program_error(code: u32) -> Option<ModularFailure> {
+pub fn classify_program_error(code: u32) -> Option<ExpectedFailure> {
     Some(match code {
-        6024 => ModularFailure::KillSwitchActivated,
-        6138 => ModularFailure::ConfigurationDisabled,
-        6025 | 6043 | 6144 | 6170 => ModularFailure::PermissionlessNotAllowed,
-        6090 => ModularFailure::ProgramNotMintAuthority,
-        6041 => ModularFailure::NoActiveVector,
-        6161 => ModularFailure::SupplyExclusionsRequired,
-        6003 => ModularFailure::TransferFeeNotSupported,
-        6126 => ModularFailure::MinimumOutNotMet,
-        6007 => ModularFailure::Expired,
-        6095 => ModularFailure::InsufficientLiquidity,
-        6111 => ModularFailure::AmountNotTradable,
-        6001 | 6002 => ModularFailure::MintLimitExceeded,
+        6024 => ExpectedFailure::KillSwitchActivated,
+        6138 => ExpectedFailure::ConfigurationDisabled,
+        6025 | 6043 | 6144 | 6170 => ExpectedFailure::PermissionlessNotAllowed,
+        6090 => ExpectedFailure::ProgramNotMintAuthority,
+        6041 => ExpectedFailure::NoActiveVector,
+        6161 => ExpectedFailure::SupplyExclusionsRequired,
+        6003 => ExpectedFailure::TransferFeeNotSupported,
+        6126 => ExpectedFailure::MinimumOutNotMet,
+        6007 => ExpectedFailure::Expired,
+        6095 => ExpectedFailure::InsufficientLiquidity,
+        6111 => ExpectedFailure::AmountNotTradable,
+        6001 | 6002 => ExpectedFailure::MintLimitExceeded,
         // InvalidFee (replaced FeeConfig), InvalidMarketStatsPda, InvalidConfigurableVault
         // and its token account, IncompatiblePricer, IncompatibleQuoter,
         // LiquidityVaultRequired, MintMultisigRequired, InvalidMintMultisig,
         // LegacyBufferAccountsRequired, HaircutVaultRequired, UnexpectedHaircutVault
         6018 | 6026 | 6118 | 6123 | 6140 | 6141 | 6143 | 6147 | 6149 | 6154 | 6155 | 6156 => {
-            ModularFailure::StaleAccounts
+            ExpectedFailure::StaleAccounts
         }
         _ => return None,
     })
-}
-
-impl From<onre_pricing::PricingError> for OnreError {
-    fn from(e: onre_pricing::PricingError) -> Self {
-        match e {
-            onre_pricing::PricingError::MathOverflow => OnreError::MathOverflow,
-            onre_pricing::PricingError::NoActiveVector => OnreError::NoActiveVector,
-            onre_pricing::PricingError::ZeroPriceNotAllowed => OnreError::ZeroPriceNotAllowed,
-            onre_pricing::PricingError::ZeroPriceFixDurationNotAllowed => {
-                OnreError::ZeroPriceFixDurationNotAllowed
-            }
-            onre_pricing::PricingError::DecimalsExceedMax { max, was } => {
-                OnreError::DecimalsExceedMax { max, was }
-            }
-            // Any other current or future non_exhaustive variant surfaces.
-            _ => OnreError::CalculationError(e),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -150,27 +110,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_classifies_v6_error_codes() {
+    fn classifies_program_error_codes() {
         for (code, expected) in [
-            (6024, ModularFailure::KillSwitchActivated),
-            (6138, ModularFailure::ConfigurationDisabled),
-            (6126, ModularFailure::MinimumOutNotMet),
-            (6095, ModularFailure::InsufficientLiquidity),
-            (6141, ModularFailure::StaleAccounts),
+            (6024, ExpectedFailure::KillSwitchActivated),
+            (6138, ExpectedFailure::ConfigurationDisabled),
+            (6126, ExpectedFailure::MinimumOutNotMet),
+            (6095, ExpectedFailure::InsufficientLiquidity),
+            (6141, ExpectedFailure::StaleAccounts),
         ] {
-            assert_eq!(classify_modular_program_error(code), Some(expected));
+            assert_eq!(classify_program_error(code), Some(expected));
         }
-        assert_eq!(classify_modular_program_error(1), None);
-    }
-
-    #[test]
-    fn test_unmapped_pricing_error_surfaces_faithfully() {
-        // Previously-unmapped variants must no longer collapse to MathOverflow.
-        let err: OnreError = onre_pricing::PricingError::InsufficientLiquidity.into();
-        assert!(matches!(err, OnreError::CalculationError(_)));
-        assert_eq!(
-            err.to_string(),
-            "token out amount exceeds available liquidity"
-        );
+        assert_eq!(classify_program_error(1), None);
     }
 }

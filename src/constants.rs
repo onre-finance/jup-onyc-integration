@@ -31,7 +31,6 @@ pub const STATE_ACCOUNT_DISCRIMINATOR: [u8; 8] = [216, 146, 107, 94, 104, 75, 18
 // Modular PDA seeds, from onre-sol `model/seeds.rs`
 pub const SEED_MANAGED_TOKEN: &[u8] = b"managed_token";
 pub const SEED_PRICER: &[u8] = b"pricer";
-pub const SEED_OFFER_CONFIG: &[u8] = b"offer_config";
 pub const SEED_SUPPLY_EXCLUSIONS: &[u8] = b"supply_exclusions";
 pub const SEED_BUFFER: &[u8] = b"buffer";
 pub const SEED_BUFFER_RESERVE: &[u8] = b"buffer_reserve";
