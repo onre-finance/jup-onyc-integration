@@ -16,7 +16,8 @@ use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
 use spl_associated_token_account::get_associated_token_address_with_program_id;
 use spl_token_2022::extension::{
-    transfer_fee::TransferFeeConfig, BaseStateWithExtensions, StateWithExtensions,
+    pausable::PausableConfig, transfer_fee::TransferFeeConfig, BaseStateWithExtensions,
+    StateWithExtensions,
 };
 
 pub(super) type AccountMap = HashMap<Pubkey, Account>;
@@ -43,6 +44,11 @@ pub enum ModularStatus {
     SupplyExclusionsMissing,
     /// A mint has a current or scheduled Token-2022 transfer fee
     TransferFeeUnsupported,
+    /// A Token-2022 mint is paused, which stops all its transfers, mints and burns
+    TokenPaused,
+    /// The token account of a vault this offer pays from or prices against is frozen.
+    /// A buy that needs no refill would still execute with a frozen destination.
+    VaultFrozen,
 }
 
 fn pda(seeds: &[&[u8]]) -> Pubkey {
@@ -83,23 +89,40 @@ impl AccountReader<'_> {
     }
 
     fn mint(&self, key: Pubkey) -> Result<MintInfo, OnreError> {
-        MintInfo::load(key, self.0.get(&key).ok_or(OnreError::NoAccountFound(key))?)
+        let account = self.0.get(&key).ok_or(OnreError::NoAccountFound(key))?;
+        MintInfo::load(key, account, self.epoch())
     }
 
-    /// Balance of `owner`'s ATA. Zero while it does not exist, as on chain.
-    fn balance(&self, owner: &Pubkey, token: &TokenInfo) -> Result<u64, OnreError> {
+    /// The cluster epoch from the Clock sysvar, or 0 if the cache does not hold it. An
+    /// epoch older than the current one only keeps a retired transfer fee in effect.
+    fn epoch(&self) -> u64 {
+        self.0
+            .get(&SYSVAR_CLOCK)
+            .and_then(|clock| clock.data.get(16..24)?.try_into().ok())
+            .map_or(0, u64::from_le_bytes)
+    }
+
+    /// `owner`'s ATA. Holds zero while it does not exist, as on chain.
+    fn holding(&self, owner: &Pubkey, token: &TokenInfo) -> Result<Holding, OnreError> {
         let key = token.get_associated_token_address(owner);
         let Some(account) = self.0.get(&key).filter(|account| !account.data.is_empty()) else {
-            return Ok(0);
+            return Ok(Holding::default());
         };
         StateWithExtensions::<spl_token_2022::state::Account>::unpack(&account.data)
-            .map(|account| account.base.amount)
+            .map(|account| Holding {
+                amount: account.base.amount,
+                frozen: account.base.is_frozen(),
+            })
             .map_err(|_| OnreError::DeserializationFailed(key))
     }
 
     /// The curve target of a liquidity vault. Only `VaultConfig` vaults have targets;
-    /// a legacy vault may serve as custody without any.
+    /// legacy vaults may serve as custody without any. One of those, the redemption
+    /// authority, is a bare signing PDA with no account behind it.
     fn curve_target_bps(&self, key: Pubkey) -> Result<u16, OnreError> {
+        if key == pda(&[SEED_REDEMPTION_OFFER_VAULT_AUTHORITY]) {
+            return Ok(0);
+        }
         let account = self.0.get(&key).ok_or(OnreError::NoAccountFound(key))?;
         if !account
             .data
@@ -126,22 +149,30 @@ fn check_owner(key: Pubkey, account: &Account) -> Result<(), OnreError> {
     Ok(())
 }
 
+/// A vault's token account.
+#[derive(Copy, Clone, Debug, Default)]
+struct Holding {
+    amount: u64,
+    frozen: bool,
+}
+
 #[derive(Copy, Clone, Debug)]
 struct MintInfo {
     token: TokenInfo,
     authority: Option<Pubkey>,
     charges_fee: bool,
+    paused: bool,
 }
 
 impl MintInfo {
-    fn load(key: Pubkey, account: &Account) -> Result<Self, OnreError> {
+    fn load(key: Pubkey, account: &Account, epoch: u64) -> Result<Self, OnreError> {
         let token = TokenInfo::new(&key, account)?;
         let mint = StateWithExtensions::<spl_token_2022::state::Mint>::unpack(&account.data)
             .map_err(|_| OnreError::DeserializationFailed(key))?;
-        // The program rejects a fee in the current epoch. The venue does not know the
-        // epoch, so it also rejects one that is scheduled or about to end.
+        // The program rejects a fee in the current epoch. A scheduled one is rejected
+        // too, since it may take effect before the next refresh.
         let charges_fee = mint.get_extension::<TransferFeeConfig>().is_ok_and(|fees| {
-            [&fees.older_transfer_fee, &fees.newer_transfer_fee]
+            [fees.get_epoch_fee(epoch), &fees.newer_transfer_fee]
                 .iter()
                 .any(|fee| {
                     u16::from(fee.transfer_fee_basis_points) > 0 || u64::from(fee.maximum_fee) > 0
@@ -151,6 +182,9 @@ impl MintInfo {
             token,
             authority: mint.base.mint_authority.into(),
             charges_fee,
+            paused: mint
+                .get_extension::<PausableConfig>()
+                .is_ok_and(|config| config.paused.into()),
         })
     }
 }
@@ -167,11 +201,11 @@ struct OfferData {
     fee: FeeConfig,
     token_in: MintInfo,
     token_out: MintInfo,
-    /// Asset balance and target of the vault the curve prices against
-    liquidity: u64,
+    /// Asset holding and target of the vault the curve prices against
+    liquidity: Holding,
     curve_target_bps: u16,
     /// Managed tokens a buy pays out of, when it does not mint
-    buy_inventory: Option<u64>,
+    buy_inventory: Option<Holding>,
     excluded_supply: Option<u64>,
     /// The BUFFER that currently accrues, if it is initialized
     buffer: Option<Buffer>,
@@ -254,6 +288,7 @@ impl ModularOffer {
             pda(&[SEED_SUPPLY_EXCLUSIONS, managed.as_ref()]),
             pda(&[SEED_BUFFER, managed.as_ref()]),
             pda(&[SEED_BUFFER_STATE]),
+            SYSVAR_CLOCK,
         ];
         keys.extend(c.pressure_state);
         let inventory = c.source_vault.filter(|_| c.direction == Direction::Buy);
@@ -272,6 +307,11 @@ impl ModularOffer {
         keys
     }
 
+    /// Drops the loaded data, so that the offer cannot quote until it is loaded again.
+    pub(super) fn invalidate(&mut self) {
+        self.data = None;
+    }
+
     /// Reloads the OfferConfig alone. Returns whether it references other components
     /// than before; its data must then be fetched again.
     pub(super) fn refresh_config(&mut self, accounts: &AccountMap) -> Result<bool, OnreError> {
@@ -280,15 +320,10 @@ impl ModularOffer {
             .ok_or(OnreError::NoAccountFound(self.key))?;
         let before = self.required_pubkeys();
         self.config = Self::from_account(self.key, account)?.config;
-        let changed = before != self.required_pubkeys();
-        if changed {
-            self.data = None;
-        }
-        Ok(changed)
+        Ok(before != self.required_pubkeys())
     }
 
     pub(super) fn load_data(&mut self, accounts: &AccountMap) -> Result<(), OnreError> {
-        self.data = None;
         let c = &self.config;
         let reader = AccountReader(accounts);
         let managed_mint = c.managed_mint();
@@ -306,13 +341,13 @@ impl ModularOffer {
         };
         let (liquidity, curve_target_bps) = match c.curve_vault() {
             Some(vault) => (
-                reader.balance(&vault, &asset.token)?,
+                reader.holding(&vault, &asset.token)?,
                 reader.curve_target_bps(vault)?,
             ),
-            None => (0, 0),
+            None => (Holding::default(), 0),
         };
         let buy_inventory = match (c.direction, c.source_vault) {
-            (Direction::Buy, Some(vault)) => Some(reader.balance(&vault, &token_out.token)?),
+            (Direction::Buy, Some(vault)) => Some(reader.holding(&vault, &token_out.token)?),
             _ => None,
         };
         let buffer = if state.onyc_per_mint_buffer_active {
@@ -377,6 +412,10 @@ impl ModularOffer {
             ModularStatus::SupplyExclusionsMissing
         } else if d.token_in.charges_fee || d.token_out.charges_fee {
             ModularStatus::TransferFeeUnsupported
+        } else if d.token_in.paused || d.token_out.paused {
+            ModularStatus::TokenPaused
+        } else if d.liquidity.frozen || d.buy_inventory.is_some_and(|holding| holding.frozen) {
+            ModularStatus::VaultFrozen
         } else {
             ModularStatus::Active
         })
@@ -426,7 +465,7 @@ impl ModularOffer {
                     asset_decimals,
                     managed_decimals,
                     circulating_supply: supply.saturating_sub(excluded),
-                    liquidity: d.liquidity,
+                    liquidity: d.liquidity.amount,
                     curve_target_bps: d.curve_target_bps,
                     pressure: prop_amm.pressure,
                 },
@@ -464,9 +503,11 @@ impl ModularOffer {
                         .checked_add(minted)
                         .is_some_and(|supply| m.max_supply == 0 || supply <= m.max_supply)
         };
+        // An inventory vault that receives BUFFER fees also gains this trade's accrual on
+        // chain. Not counted: it only refuses a buy of nearly the whole inventory.
         let trade_fits = match (c.direction, d.buy_inventory) {
             (Direction::Buy, None) => mints_fit(out, supply.saturating_add(accrued)),
-            (Direction::Buy, Some(inventory)) => out <= inventory,
+            (Direction::Buy, Some(inventory)) => out <= inventory.amount,
             (Direction::Sell, _) => true,
         };
         Ok((mints_fit(accrued, supply) && trade_fits).then_some(out))

@@ -14,11 +14,15 @@ use solana_pubkey::Pubkey;
 ///
 /// Create it from one OfferConfig and [`add_offer`](Self::add_offer) the reverse one.
 /// OnRe chooses the instance IDs, so the two addresses are configuration. Runs next to
-/// [`OnreVenue`](crate::OnreVenue): the two systems have separate liquidity and pressure.
+/// [`OnreVenue`](crate::OnreVenue): the two systems have separate pressure, and separate
+/// liquidity unless OnRe selects a legacy vault as custody.
 #[derive(Clone, Debug)]
 pub struct OnreV6Venue {
     offers: Vec<ModularOffer>,
 }
+
+/// Batches one refresh may fetch while the OfferConfigs keep changing.
+const MAX_BATCHES: usize = 3;
 
 impl FromAccount for OnreV6Venue {
     /// Accepts only instant permissionless offers.
@@ -130,25 +134,44 @@ impl OnreV6Venue {
         keys
     }
 
-    /// Refreshes every offer from one batch of accounts, and from a second one if an
-    /// OfferConfig now references other components.
+    /// Refreshes every offer from one batch of accounts. If an OfferConfig in it now
+    /// references other components, everything is fetched again: the data in use always
+    /// comes from the last batch alone, OfferConfigs included.
     ///
-    /// If the cache does not hold the new components yet, this fails with
-    /// `NoAccountFound` and leaves the offer uninitialized;
+    /// Every offer is unloaded first, so none quotes from data older than this call. On
+    /// failure this returns the first error; offers whose accounts were all present are
+    /// loaded and usable, the others return `NotInitialized` until the next refresh.
+    ///
+    /// If the cache does not hold replaced components yet, that is `NoAccountFound`, and
     /// `get_required_pubkeys_for_update` then lists them.
     pub async fn update_state(&mut self, cache: &dyn AccountsCache) -> Result<(), OnreError> {
-        let mut accounts = self.fetch(cache).await?;
-        let mut changed = false;
         for offer in &mut self.offers {
-            changed |= offer.refresh_config(&accounts)?;
+            offer.invalidate();
         }
-        if changed {
-            accounts = self.fetch(cache).await?;
+        let mut batches = 0;
+        let (accounts, refreshed) = loop {
+            let accounts = self.fetch(cache).await?;
+            batches += 1;
+            let refreshed: Vec<Result<bool, OnreError>> = self
+                .offers
+                .iter_mut()
+                .map(|offer| offer.refresh_config(&accounts))
+                .collect();
+            let changed = refreshed.iter().any(|changed| matches!(changed, Ok(true)));
+            if !changed || batches == MAX_BATCHES {
+                break (accounts, refreshed);
+            }
+        };
+        let mut result = Ok(());
+        for (offer, refreshed) in self.offers.iter_mut().zip(refreshed) {
+            result = result.and(match refreshed {
+                Ok(false) => offer.load_data(&accounts),
+                // Still changing: this batch was not requested for its new components.
+                Ok(true) => Err(OnreError::FailedToFetchMultipleAccounts),
+                Err(error) => Err(error),
+            });
         }
-        for offer in &mut self.offers {
-            offer.load_data(&accounts)?;
-        }
-        Ok(())
+        result
     }
 
     async fn fetch(&self, cache: &dyn AccountsCache) -> Result<AccountMap, OnreError> {

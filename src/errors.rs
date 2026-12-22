@@ -142,7 +142,8 @@ pub enum ModularFailure {
     /// 6001, 6002: the managed token's supply or per-mint cap.
     MintLimitExceeded,
     /// The accounts no longer match the on-chain configuration. Refresh the venue and
-    /// rebuild the instruction.
+    /// rebuild the instruction. Check its status as well: a disabled canonical Pricer
+    /// also reports this (6140), and a rebuilt instruction then fails the same way.
     StaleAccounts,
 }
 
