@@ -6,6 +6,7 @@ pub mod error;
 pub mod hard_wall;
 mod hard_wall_math;
 mod math_utils;
+pub mod modular;
 pub mod pricing;
 pub mod sell;
 pub mod types;
