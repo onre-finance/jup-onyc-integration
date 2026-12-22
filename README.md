@@ -197,8 +197,9 @@ let quote = venue.quote(request.clone())?;
 let ix = venue.generate_swap_instruction(request, user, minimum_amount_out, now + 60)?;
 ```
 
-`OnreVenue` (v5) is unchanged. Create both venues to route through both systems; each
-has its own liquidity and pressure.
+`OnreVenue` (v5) is unchanged. Create both venues to route through both systems. Each
+has its own pressure, and its own liquidity unless OnRe selects a legacy vault, such as
+the v5 redemption vault, as the V6 custody. Both then draw on the same balance.
 
 ### Instruction
 
@@ -248,8 +249,17 @@ program ID.
 ### Quotes
 
 `quote()` prices with the local clock, `quote_at()` with a time you supply, such as the
-cluster clock. The result equals the on-chain output to the last unit if no other trade,
-refresh or price step comes first.
+cluster clock. The result equals the on-chain output to the last unit if the swap executes
+at that cluster time and nothing changed the watched accounts since the last update.
+
+- The payout also moves between price steps, because the pressure of the
+  previous epoch decays. A local clock ahead of the chain can therefore quote too much.
+  The largest change measured in one second was 0.001%, or 8,023 units on a 1,000 ONyc
+  sell, just after an epoch with heavy selling ended. `minimum_amount_out` protects the
+  user, so leave some slippage below the quote.
+- A time before the start of the volume epoch or the last BUFFER accrual is moved forward
+  to it, since the cluster clock has already passed both. A swap that did execute before
+  the last accrual would fail with 6125 (`InvalidTimestamp`).
 
 - `not_enough_liquidity` is set when the direction is not `Active`, and when the amount
   exceeds the vault, the point where the haircut reaches 100%, or OnRe's mint caps.
@@ -259,10 +269,19 @@ refresh or price step comes first.
 ### Emergency states
 
 `status(&input_mint, &output_mint)` returns a `ModularStatus` for that direction: kill
-switch, a disabled offer, managed token, Pricer, Quoter or FeeConfig, or a setup the
-program would reject. Only `Active` is quotable. `classify_modular_program_error` maps
-on-chain failures to a `ModularFailure`. For `StaleAccounts`, refresh the venue and
-rebuild the instruction. `classify_program_error` keeps its v5 meaning.
+switch, a disabled offer, managed token, Pricer, Quoter or FeeConfig, a paused
+Token-2022 mint, a frozen vault account, or a setup the program would reject. Only
+`Active` is quotable. `classify_modular_program_error` maps on-chain failures to a
+`ModularFailure`. For `StaleAccounts`, refresh the venue, check `status()` again and
+rebuild the instruction only if it is `Active`: a disabled canonical Pricer also fails
+with 6140 (`StaleAccounts`), and rebuilding does not help then. `classify_program_error`
+keeps its v5 meaning.
+
+The venue watches only the vault accounts that determine the quote. It cannot see a
+frozen account of the user, or of OnRe's fee, proceeds, haircut, intermediary or
+sell-destination vaults. Such a swap still quotes and then fails on chain with the token
+program's error 17 (`AccountFrozen`), which is not an OnRe code. A mint paused after the
+last refresh fails with 67 (`MintPaused`).
 
 ## What a partner needs to switch to V6
 
@@ -273,14 +292,20 @@ rebuild the instruction. `classify_program_error` keeps its v5 meaning.
 3. **Accounts to watch.** Subscribe to `get_required_pubkeys_for_update()` and call
    `update_state` when any of them changes. Ask for the keys again after every update:
    if OnRe replaced a component that the cache does not hold, the update fails with
-   `NoAccountFound` once and the new keys are then listed.
+   `NoAccountFound` once and the new keys are then listed. A failed update never leaves
+   older data in use: directions it could not load return `NotInitialized`. The list
+   includes the Clock sysvar, which tells whether a removed Token-2022 transfer fee has
+   stopped applying. It changes every slot and need not trigger an update by itself; a
+   missing or old value only keeps such a mint disabled for longer.
 4. **Lookup table.** A versioned transaction with an address lookup table is required.
    The swap alone is about 1,400 bytes without one, above the 1,232-byte limit, and
    about 360 bytes with every account except the user in a table. Only the user's two
    token accounts change per user; the rest can be in one static table per direction.
    The tests use up to 40 account locks (of 64).
-5. **Compute.** Swaps in the tests used about 190,000 to 325,000 units, depending on
-   the mints and on token accounts created on first use. Start with a 400,000 limit.
+5. **Compute.** Set a limit of 500,000 units for the swap. Measured over 480 test
+   setups, a swap used 156,000 to 259,000 units once its token accounts existed, and
+   223,000 to 386,000 when it had to create them, such as for a first-time user. The
+   cost varies with the mints, since it includes address derivations.
 6. **Quote differences from v5.**
    - Buys now take the curve and cadence haircut too, so large or repeated buys get a
      worse price than NAV. In v5 only sells did.
@@ -291,8 +316,11 @@ rebuild the instruction. `classify_program_error` keeps its v5 meaning.
    - v5 and V6 prices can differ while both are live.
 7. **OnRe's switch from the legacy BUFFER** needs nothing from you: the instruction
    always carries both account sets, and `update_state` follows the change. If OnRe
-   later mints through a multisig, swaps built before the next refresh fail with
-   `StaleAccounts`.
+   later mints ONyc through a multisig, there is a gap: the venue passes
+   `mint_multisig` only once it is configured on chain, so a swap built before that
+   change and landing after it fails with 6147 (`StaleAccounts`) until the venue
+   refreshes. This deviates from steps 12 and 28 of OnRe's transition checklist, which
+   want clients to pass the multisig in advance. OnRe has yet to decide on it.
 
 Before the route is live, OnRe must upgrade the program, register ONyc with its Pricer,
 supply exclusions and market stats, make the program the mint authority, create
@@ -318,16 +346,21 @@ Run tests:
 cargo test
 ```
 
-The LiteSVM integration tests (`tests/v5_integration.rs`) execute against the
-locally built v5 program. Build it first:
+The LiteSVM integration tests run against a locally built onre-sol program:
+
+| Tests | onre-sol build |
+|-------|----------------|
+| `tests/v6_integration.rs` | The program V6 line, currently branch `fix/program-v6-ottersec`. `master` does not work: its `take_offer` is a different, older instruction |
+| `tests/v5_integration.rs` | The same build, or `master` |
+
+Build once from the V6 branch to run everything:
 
 ```bash
-cd ../onre-sol && git checkout master && anchor build
+cd ../onre-sol && git checkout fix/program-v6-ottersec && anchor build
 ```
 
-`tests/v6_integration.rs` needs a program V6 build, which also passes the v5 tests. On a
-machine with several `rustup` installations, `anchor build` can fail on the toolchain
-name; put `~/.cargo/bin` first in `PATH`.
+On a machine with several `rustup` installations, `anchor build` can fail on the
+toolchain name; put `~/.cargo/bin` first in `PATH`.
 
 The binary is loaded from `../onre-sol/target/deploy/onreapp.so` by default;
 override with `ONREAPP_SO_PATH`. LiteSVM 0.18 loads both SBPF v3 (current builds)
