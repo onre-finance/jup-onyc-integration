@@ -1037,3 +1037,516 @@ fn a_time_before_the_buffer_baseline_is_quoted_at_the_baseline_but_not_executabl
     let ix = f.swap_ix(Side::Buy, 100 * USD, 1);
     assert_eq!(f.execute_raw(Side::Buy, ix), Err(INVALID_TIMESTAMP));
 }
+
+/// The setups of a NAV buy: minting without any vault, minting with a linked pressure
+/// state while refilling the sell route's vault, and paying out of an ONyc vault.
+fn nav_buys() -> [Nav; 3] {
+    [
+        Nav::default(),
+        Nav {
+            linked: true,
+            destination: Some(liquidity_vault()),
+            ..Nav::default()
+        },
+        Nav {
+            source: Some(vault(2, 1)),
+            ..Nav::default()
+        },
+    ]
+}
+
+/// ONyc for `amount` USD at `price` after the harness fee of 5 bps, at least 0.01 USD.
+fn nav_out(amount: u64, price: u64) -> u64 {
+    let net = amount - (amount * 5).div_ceil(10_000).max(USD / 100);
+    (net as u128 * 1_000_000_000_000 / price as u128) as u64
+}
+
+#[test]
+fn nav_buy_quotes_equal_onchain_output() {
+    for asset_2022 in [false, true] {
+        for nav in nav_buys() {
+            let mut f = V6::new(Setup {
+                asset_2022,
+                onyc_inventory: nav.source.map(|_| 1_000_000 * ONYC),
+                ..Setup::default()
+            });
+            let (asset, onyc) = (f.asset, f.onyc());
+            f.use_nav_offer(Side::Buy, nav);
+            f.fund(asset, f.ctx.user.pubkey(), 10_000_000 * USD);
+            // From the smallest amount that pays out to far more than the 20,000 USD in
+            // the liquidity vault, which a Prop AMM buy could not exceed.
+            let sizes = [
+                USD / 100 + 1,
+                USD,
+                1_234_567_891,
+                50_000 * USD,
+                200_000 * USD,
+            ];
+            // The pricer steps daily, starting at the current second.
+            let start = f.now() as i64;
+            let first_price = 1_050_287_671;
+            let mut prices = vec![];
+            for (round, time) in [0, DAY - 1, DAY, 5 * DAY / 2].into_iter().enumerate() {
+                f.advance(start + time - f.now() as i64);
+                let supply = f.onyc_supply();
+                for size in sizes {
+                    let refilled = f.balance(liquidity_vault(), asset);
+                    let out = f.assert_exact(Side::Buy, size);
+                    prices.push(((size as u128) * 1_000_000_000_000 / out as u128) as u64);
+                    if time < DAY {
+                        assert_eq!(out, nav_out(size, first_price), "{nav:?} {size}");
+                    } else {
+                        assert!(out < nav_out(size, first_price), "{nav:?} {size}");
+                    }
+                    if nav.destination.is_none() {
+                        assert_eq!(f.balance(liquidity_vault(), asset), refilled);
+                    }
+                }
+                assert!(f.onyc_supply() > supply || nav.source.is_some());
+                f.assert_exact(Side::Sell, 100 * ONYC);
+                if round == 1 {
+                    f.advance(0);
+                    f.switch_buffer();
+                }
+            }
+            if nav.destination.is_some() {
+                assert!(f.balance(liquidity_vault(), asset) > 25_000 * USD);
+            }
+            for buffer in [
+                pda(&[b"reserve_vault_authority"]),
+                pda(&[b"buffer_reserve", onyc.as_ref()]),
+            ] {
+                assert!(f.balance(buffer, onyc) > 0, "BUFFER accrued");
+            }
+        }
+    }
+}
+
+#[test]
+fn nav_buys_need_no_liquidity() {
+    let mut f = V6::new(Setup {
+        liquidity: 0,
+        ..Setup::default()
+    });
+    let empty = f.quote(Side::Buy, 100 * USD);
+    assert!(empty.not_enough_liquidity, "the Prop AMM needs some");
+    let mut venue = f.venue();
+    // OnRe can also turn the existing offer into a NAV offer.
+    let nav = nav_buys()[1];
+    f.set_offer_nav(Side::Buy, nav);
+    if f.refresh(&mut venue).is_err() {
+        f.refresh(&mut venue).unwrap();
+    }
+    let quoted = venue
+        .quote_at(f.request(Side::Buy, 100 * USD), f.now())
+        .unwrap()
+        .expected_output;
+    assert_eq!(f.assert_exact(Side::Buy, 100 * USD), quoted);
+    assert!(f.balance(liquidity_vault(), f.asset) > 0);
+}
+
+#[test]
+fn nav_buys_stop_at_the_inventory_and_mint_caps() {
+    let amount = 1_000 * USD;
+    let refused = |f: &mut V6, failure| {
+        let quote = f.quote(Side::Buy, amount);
+        assert!(quote.not_enough_liquidity && quote.expected_output == 0);
+        assert_eq!(f.swap(Side::Buy, amount, 1), Err(failure));
+    };
+    // One unit short of the output, then exactly the output.
+    let out = nav_out(amount, 1_050_287_671);
+    for inventory in [out - 1, out] {
+        let mut f = V6::new(Setup {
+            onyc_inventory: Some(inventory),
+            ..Setup::default()
+        });
+        f.use_nav_offer(Side::Buy, nav_buys()[2]);
+        if inventory < out {
+            refused(&mut f, ModularFailure::InsufficientLiquidity);
+        } else {
+            assert_eq!(f.assert_exact(Side::Buy, amount), out);
+        }
+    }
+
+    // Minting: the per-mint cap, then the maximum supply, which the BUFFER uses first.
+    let mut f = V6::new(Setup::default());
+    f.use_nav_offer(Side::Buy, Nav::default());
+    let limit = ModularFailure::MintLimitExceeded;
+    f.assert_exact(Side::Buy, USD); // settles the BUFFER
+    let out = f.quote(Side::Buy, amount).expected_output;
+    f.set_mint_limits(0, out - 1);
+    refused(&mut f, limit);
+    f.set_mint_limits(0, out);
+    f.assert_exact(Side::Buy, amount);
+
+    let before = f.onyc_supply();
+    f.advance(3_600);
+    let out = f.quote(Side::Buy, amount).expected_output;
+    // The harness BUFFER accrues at 20%, the Pricer at 10%.
+    let accrued =
+        onre_pricing::modular::gross_buffer_accrual(before, 200_000, 100_000, 3_600).unwrap();
+    assert!(accrued > 0);
+    f.set_mint_limits(before + accrued + out - 1, 0);
+    refused(&mut f, limit);
+    f.set_mint_limits(before + accrued + out, 0);
+    f.assert_exact(Side::Buy, amount);
+    assert_eq!(f.onyc_supply(), before + accrued + out);
+}
+
+#[test]
+fn nav_buys_follow_the_mint_multisig() {
+    let mut f = V6::new(Setup::default());
+    f.use_nav_offer(Side::Buy, Nav::default());
+    f.switch_buffer();
+    let direct = f.swap_ix(Side::Buy, 100 * USD, 1);
+    let multisig = f.enable_mint_multisig();
+    assert_eq!(
+        f.execute(Side::Buy, direct),
+        Err(ModularFailure::StaleAccounts)
+    );
+    let ix = f.swap_ix(Side::Buy, 100 * USD, 1);
+    assert_eq!(ix.accounts[23].pubkey, multisig);
+    f.advance(3_600);
+    f.assert_exact(Side::Buy, 1_000 * USD);
+}
+
+#[test]
+fn first_time_users_get_exact_nav_buys_within_the_compute_limit() {
+    let mut most_compute = 0;
+    for asset_2022 in [false, true] {
+        for nav in nav_buys() {
+            let mut f = V6::new(Setup {
+                asset_2022,
+                onyc_inventory: nav.source.map(|_| 10_000 * ONYC),
+                ..Setup::default()
+            });
+            f.use_nav_offer(Side::Buy, nav);
+            let (asset, onyc, user) = (f.asset, f.onyc(), f.ctx.user.pubkey());
+            let permissionless = pda(&[b"permissionless-1"]);
+            for (owner, mint) in [
+                (user, onyc),
+                (permissionless, asset),
+                (permissionless, onyc),
+                (vault(0, 0), asset),
+                (vault(1, 0), asset),
+            ] {
+                f.remove_token_account(owner, mint);
+            }
+            let out = f.assert_exact(Side::Buy, 1_000 * USD);
+            assert_eq!(f.balance(user, onyc), out);
+            most_compute = most_compute.max(f.most_compute);
+        }
+    }
+    println!("first-time NAV buys: up to {most_compute} CU");
+    assert!(most_compute < RECOMMENDED_COMPUTE_UNITS);
+}
+
+#[test]
+fn a_nav_buy_moves_the_sell_quote_only_through_a_linked_pressure_state() {
+    let tracker = |f: &V6| f.ctx.svm.get_account(&prop_amm_state()).unwrap().data;
+    let mut sell_quotes = vec![];
+    for linked in [false, true] {
+        let mut f = V6::new(Setup::default());
+        f.use_nav_offer(
+            Side::Buy,
+            Nav {
+                linked,
+                ..Nav::default()
+            },
+        );
+        // Sell pressure for the buy to relieve, enough to move the wall below its target.
+        f.assert_exact(Side::Sell, 6_000 * ONYC);
+        let price_before = f.quote(Side::Buy, 2_000 * USD).expected_output;
+        let state = tracker(&f);
+        let out = f.assert_exact(Side::Buy, 2_000 * USD);
+        assert_eq!(out, nav_out(2_000 * USD, 1_050_287_671));
+        assert_eq!(out, price_before);
+
+        let after = onre_titan::v6::accounts::PropAmmState::load(&tracker(&f))
+            .unwrap()
+            .pressure;
+        if linked {
+            assert_eq!(after.current_buy_volume, 1_999 * USD as u128);
+            assert_eq!(after.current_buy_trade_count, 1);
+        } else {
+            assert_eq!(tracker(&f), state);
+        }
+        // The recorded volume does not price the next NAV buy.
+        assert_eq!(f.quote(Side::Buy, 2_000 * USD).expected_output, out);
+
+        sell_quotes.push(f.quote(Side::Sell, 1_000 * ONYC).expected_output);
+        f.assert_exact(Side::Sell, 1_000 * ONYC);
+        // The buy also rolls a linked tracker into the next epoch.
+        f.advance(3 * DAY / 2);
+        f.assert_exact(Side::Buy, 500 * USD);
+        f.assert_exact(Side::Sell, 1_000 * ONYC);
+    }
+    assert!(sell_quotes[1] > sell_quotes[0], "{sell_quotes:?}");
+}
+
+#[test]
+fn a_changed_pressure_link_is_reported_as_stale_then_followed() {
+    let mut f = V6::new(Setup::default());
+    f.use_nav_offer(Side::Buy, Nav::default());
+    for linked in [true, false] {
+        let stale = f.swap_ix(Side::Buy, 100 * USD, 1);
+        f.set_nav_link(Side::Buy, linked);
+        assert_eq!(
+            f.execute(Side::Buy, stale),
+            Err(ModularFailure::StaleAccounts)
+        );
+        let state = f.swap_ix(Side::Buy, 100 * USD, 1).accounts[34].clone();
+        assert_eq!(
+            (state.pubkey, state.is_writable),
+            if linked {
+                (prop_amm_state(), true)
+            } else {
+                (ONRE_PROGRAM_ID, false)
+            }
+        );
+        f.assert_exact(Side::Buy, 100 * USD);
+    }
+}
+
+#[test]
+fn nav_buy_emergency_states_are_not_quotable_and_classified() {
+    let mut f = V6::new(Setup::default());
+    f.use_nav_offer(Side::Buy, nav_buys()[1]);
+    let (input, output) = f.mints(Side::Buy);
+    let amount = 100 * USD;
+    for (instruction, component, status) in [
+        (
+            "set_offer_config_enabled",
+            f.offer(Side::Buy),
+            ModularStatus::OfferDisabled,
+        ),
+        (
+            "set_managed_token_enabled",
+            f.managed_token(),
+            ModularStatus::ManagedTokenDisabled,
+        ),
+        (
+            "set_pricer_enabled",
+            f.pricer(),
+            ModularStatus::PricerDisabled,
+        ),
+        (
+            "set_quoter_enabled",
+            nav_quoter(),
+            ModularStatus::QuoterDisabled,
+        ),
+        (
+            "set_fee_config_enabled",
+            V6::fee_config_of(Side::Buy),
+            ModularStatus::FeeConfigDisabled,
+        ),
+    ] {
+        f.set_enabled(instruction, component, false);
+        assert_eq!(f.venue().status(&input, &output).unwrap(), status);
+        assert!(f.quote(Side::Buy, amount).not_enough_liquidity);
+        assert_eq!(
+            f.swap(Side::Buy, amount, 1),
+            Err(ModularFailure::ConfigurationDisabled),
+            "{instruction}"
+        );
+        f.set_enabled(instruction, component, true);
+        f.assert_exact(Side::Buy, amount);
+    }
+
+    f.set_kill_switch(true);
+    assert_eq!(
+        f.venue().status(&input, &output).unwrap(),
+        ModularStatus::KillSwitchActive
+    );
+    assert!(f.quote(Side::Buy, amount).not_enough_liquidity);
+    assert_eq!(
+        f.swap(Side::Buy, amount, 1),
+        Err(ModularFailure::KillSwitchActivated)
+    );
+    f.set_kill_switch(false);
+
+    // Each route has its own quoter, even when the pressure state is shared.
+    f.set_enabled("set_quoter_enabled", nav_quoter(), false);
+    f.assert_exact(Side::Sell, 100 * ONYC);
+    f.set_enabled("set_quoter_enabled", nav_quoter(), true);
+    f.set_enabled("set_quoter_enabled", f.quoter(), false);
+    assert!(f.quote(Side::Sell, 100 * ONYC).not_enough_liquidity);
+    f.assert_exact(Side::Buy, amount);
+
+    // Settlement refreshes the market stats, so NAV buys need the exclusions too.
+    let exclusions = f.supply_exclusions();
+    f.ctx
+        .svm
+        .set_account(exclusions, Account::default())
+        .unwrap();
+    assert_eq!(
+        f.venue().status(&input, &output).unwrap(),
+        ModularStatus::SupplyExclusionsMissing
+    );
+    assert_eq!(
+        f.swap(Side::Buy, amount, 1),
+        Err(ModularFailure::SupplyExclusionsRequired)
+    );
+}
+
+#[test]
+fn nav_buy_accounts_differ_from_a_prop_amm_buy_only_in_the_components() {
+    for (nav, omitted) in [
+        (nav_buys()[0], vec![34, 37, 38]),
+        (nav_buys()[1], vec![]),
+        (nav_buys()[2], vec![34, 37, 38]),
+    ] {
+        let mut f = V6::new(Setup {
+            onyc_inventory: Some(1_000 * ONYC),
+            ..Setup::default()
+        });
+        let prop_amm = f.swap_ix(Side::Buy, 100 * USD, 5);
+        f.use_nav_offer(Side::Buy, nav);
+        let ix = f.swap_ix(Side::Buy, 100 * USD, 5);
+        assert_eq!(ix.data, prop_amm.data);
+        assert_eq!((ix.data.len(), ix.accounts.len()), (33, 44));
+        let mut expected = prop_amm.accounts;
+        expected[0].pubkey = f.offer(Side::Buy);
+        expected[3].pubkey = nav_quoter();
+        let source = if nav.source.is_some() {
+            vec![]
+        } else {
+            vec![35, 36]
+        };
+        for index in omitted.into_iter().chain(source) {
+            expected[index].pubkey = ONRE_PROGRAM_ID;
+            expected[index].is_writable = false;
+        }
+        assert_eq!(ix.accounts, expected);
+
+        let user = f.ctx.user.pubkey();
+        let legacy = 1
+            + 64
+            + Message::new(std::slice::from_ref(&ix), Some(&user))
+                .serialize()
+                .len();
+        assert!(legacy > 1_232, "a lookup table is needed");
+        f.execute(Side::Buy, ix).unwrap();
+        println!(
+            "{nav:?}: {legacy} bytes without a lookup table, (bytes, accounts) {:?} with, {} CU",
+            f.largest_tx, f.most_compute
+        );
+    }
+}
+
+#[test]
+fn a_nav_buy_has_the_monotonicity_a_router_relies_on() {
+    // One input unit buys at most 952 output units at this price. The fee and the output
+    // are rounded once each, so rates may differ by that much and one unit.
+    let rounding = 1_000_000_000_000 / 1_050_287_671 + 1 + 1;
+    for minimum_fee in [0, USD / 100] {
+        let mut f = V6::new(Setup::default());
+        f.create_fee_config(9, 6, 5, minimum_fee);
+        f.use_nav_offer(Side::Buy, nav_buys()[1]);
+        f.set_offer_fee(Side::Buy, 9);
+        f.fund(f.asset, f.ctx.user.pubkey(), 10_000_000 * USD);
+        // The percentage reaches the minimum fee at 20 USD.
+        let threshold = minimum_fee * 10_000 / 5;
+
+        let mut sizes: Vec<u64> = vec![];
+        let mut size = minimum_fee + 2;
+        while size < 1_000_000 * USD {
+            sizes.push(size);
+            size += size / 3 + 1;
+        }
+        // Neighbours, also around the threshold.
+        sizes.extend((0..5).map(|i| 1_234_567_890 + i));
+        sizes.extend((0..5).map(|i| 20 * USD - 2 + i));
+        sizes.sort_unstable();
+        sizes.dedup();
+        let outputs: Vec<u64> = sizes
+            .iter()
+            .map(|&size| f.assert_exact(Side::Buy, size))
+            .collect();
+
+        for (i, (&a, &out_a)) in sizes.iter().zip(&outputs).enumerate() {
+            for (&b, &out_b) in sizes.iter().zip(&outputs).skip(i + 1) {
+                assert!(out_b >= out_a, "{a} pays {out_a}, {b} pays {out_b}");
+                // out_b / b <= out_a / a, up to rounding.
+                if a >= threshold {
+                    assert!(
+                        out_b as u128 * a as u128 <= (out_a + rounding) as u128 * b as u128,
+                        "rate improves from {a} to {b}"
+                    );
+                }
+            }
+        }
+        // While the minimum fee binds, a larger trade spreads it and gets a better rate.
+        let rate = |size| nav_out(size, 1_050_287_671) as f64 / size as f64;
+        if minimum_fee > 0 {
+            assert!(rate(2 * USD) > rate(USD) && rate(20 * USD) > rate(2 * USD));
+            assert_eq!(
+                f.quote(Side::Buy, 2 * USD).expected_output,
+                nav_out(2 * USD, 1_050_287_671)
+            );
+        }
+
+        // A mint cap refuses everything above one size and nothing below it.
+        f.set_mint_limits(0, 10_000 * ONYC);
+        let venue = f.venue();
+        let mut refused = false;
+        for &size in &sizes {
+            let quote = venue.quote_at(f.request(Side::Buy, size), f.now()).unwrap();
+            assert!(!refused || quote.not_enough_liquidity);
+            refused = quote.not_enough_liquidity;
+        }
+        assert!(refused);
+    }
+}
+
+#[test]
+fn nav_sells_are_exact_up_to_the_last_unit_of_liquidity() {
+    // The net ONyc is burned, or kept in a vault.
+    for destination in [None, Some(vault(2, 1))] {
+        for linked in [false, true] {
+            for asset_2022 in [false, true] {
+                let mut f = V6::new(Setup {
+                    asset_2022,
+                    ..Setup::default()
+                });
+                let nav = Nav {
+                    linked,
+                    source: Some(liquidity_vault()),
+                    destination,
+                };
+                f.use_nav_offer(Side::Sell, nav);
+                // The smallest sell that pays out, then two ordinary ones across a step.
+                f.assert_exact(Side::Sell, ONYC / 50 + 1_000);
+                f.assert_exact(Side::Sell, 1_234_567_891_011);
+                f.advance(DAY);
+                let supply = f.onyc_supply();
+                f.assert_exact(Side::Sell, 5_000 * ONYC);
+                assert_eq!(f.onyc_supply() < supply, destination.is_none());
+                // The Prop AMM buy still sees the pressure of a linked sell.
+                f.assert_exact(Side::Buy, 1_000 * USD);
+
+                let left = f.balance(liquidity_vault(), f.asset);
+                let venue = f.venue();
+                let (mut fits, mut exceeds) = (ONYC, 90_000 * ONYC);
+                while exceeds - fits > 1 {
+                    let middle = (fits + exceeds) / 2;
+                    let request = f.request(Side::Sell, middle);
+                    if venue
+                        .quote_at(request, f.now())
+                        .unwrap()
+                        .not_enough_liquidity
+                    {
+                        exceeds = middle;
+                    } else {
+                        fits = middle;
+                    }
+                }
+                assert_eq!(
+                    f.swap(Side::Sell, exceeds, 1),
+                    Err(ModularFailure::InsufficientLiquidity)
+                );
+                assert_eq!(f.assert_exact(Side::Sell, fits), left);
+            }
+        }
+    }
+}

@@ -105,7 +105,8 @@ impl OfferConfig {
         }
     }
 
-    /// The vault whose asset balance the curve prices against.
+    /// The vault holding the asset: a sell pays out of it, a buy refills it, and a Prop
+    /// AMM curve prices against its balance. A NAV buy may have none.
     pub fn curve_vault(&self) -> Option<Pubkey> {
         match self.direction {
             Direction::Buy => self.destination_vault,

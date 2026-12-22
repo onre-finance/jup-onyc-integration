@@ -1,6 +1,7 @@
-//! Quote math of the modular Prop AMM (programV6 `take_offer`).
+//! Quote math of the modular offers (programV6 `take_offer`).
 //!
-//! Unlike the legacy instructions, buys and sells are priced on the same curve: each
+//! A NAV offer pays its net input converted at NAV ([`calculate_nav_amount_out`]). A Prop
+//! AMM offer takes a haircut off that ([`calculate_amount_out`]). Unlike the legacy instructions, buys and sells are priced on the same curve: each
 //! direction converts its net input at NAV, then takes the greater of the utilization
 //! curve and the cadence wave off the output. Only the directional pressure differs.
 //!
@@ -70,6 +71,51 @@ pub struct QuoteParams {
     pub pressure: PropAmmPressure,
 }
 
+/// Everything besides the input amount that determines a modular NAV quote.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NavParams {
+    pub direction: Direction,
+    /// Price of the offer's selected Pricer.
+    pub price: u64,
+    pub fee_bps: u16,
+    /// Fee floor in input base units.
+    pub min_fee: u64,
+    pub asset_decimals: u8,
+    pub managed_decimals: u8,
+}
+
+/// Output of a modular NAV trade of `gross_input`: the input after its fee, converted at
+/// the price and rounded down. No curve, cadence or liquidity target applies.
+///
+/// # Errors
+/// * `InvalidAmount` - the fee consumes the input, or the output rounds to zero
+/// * any error of the underlying building blocks
+pub fn calculate_nav_amount_out(gross_input: u64, params: &NavParams) -> Result<u64, PricingError> {
+    let fee = input_fee(gross_input, params.fee_bps, params.min_fee)?;
+    let net_input = gross_input - fee;
+    let out = match params.direction {
+        Direction::Buy => buy::calculate_amount_out(
+            net_input,
+            params.price,
+            0,
+            params.asset_decimals,
+            params.managed_decimals,
+        )?,
+        Direction::Sell => sell::calculate_amount_out_raw(
+            net_input,
+            params.price,
+            0,
+            0,
+            params.managed_decimals,
+            params.asset_decimals,
+        )?,
+    };
+    if out == 0 {
+        return Err(PricingError::InvalidAmount);
+    }
+    Ok(out)
+}
+
 /// Output of a modular Prop AMM trade of `gross_input` at `time`.
 ///
 /// # Errors
@@ -84,35 +130,21 @@ pub fn calculate_amount_out(
     time: u64,
     params: &QuoteParams,
 ) -> Result<u64, PricingError> {
-    let fee = input_fee(gross_input, params.fee_bps, params.min_fee)?;
-    let net_input = gross_input - fee;
-
-    let (raw_output, asset_value) = match params.direction {
-        Direction::Buy => {
-            let out = buy::calculate_amount_out(
-                net_input,
-                params.price,
-                0,
-                params.asset_decimals,
-                params.managed_decimals,
-            )?;
-            (out, net_input)
-        }
-        Direction::Sell => {
-            let out = sell::calculate_amount_out_raw(
-                net_input,
-                params.price,
-                0,
-                0,
-                params.managed_decimals,
-                params.asset_decimals,
-            )?;
-            (out, out)
-        }
+    let raw_output = calculate_nav_amount_out(
+        gross_input,
+        &NavParams {
+            direction: params.direction,
+            price: params.price,
+            fee_bps: params.fee_bps,
+            min_fee: params.min_fee,
+            asset_decimals: params.asset_decimals,
+            managed_decimals: params.managed_decimals,
+        },
+    )?;
+    let asset_value = match params.direction {
+        Direction::Buy => gross_input - input_fee(gross_input, params.fee_bps, params.min_fee)?,
+        Direction::Sell => raw_output,
     };
-    if raw_output == 0 {
-        return Err(PricingError::InvalidAmount);
-    }
 
     let hard_wall = if params.curve_target_bps == 0 {
         params.liquidity
@@ -506,6 +538,58 @@ mod tests {
         assert_eq!(
             calculate_amount_out(100_000_000_000, 200, &sell),
             Ok(198_000_000)
+        );
+    }
+
+    #[test]
+    fn nav_quotes_deduct_the_fee_and_round_down() {
+        let nav = |direction, price, fee_bps, min_fee, amount| {
+            calculate_nav_amount_out(
+                amount,
+                &NavParams {
+                    direction,
+                    price,
+                    fee_bps,
+                    min_fee,
+                    asset_decimals: 6,
+                    managed_decimals: 9,
+                },
+            )
+        };
+        let (buy, sell) = (Direction::Buy, Direction::Sell);
+        // 100 USD - 1% = 99 USD at 1.5, and 66.67 ONyc - 1% at 1.5.
+        assert_eq!(
+            nav(buy, 1_500_000_000, 100, 0, 100_000_000),
+            Ok(66_000_000_000)
+        );
+        assert_eq!(
+            nav(sell, 1_500_000_000, 100, 0, 66_666_666_666),
+            Ok(98_999_999)
+        );
+        // The fee rounds up (0.05 -> 1 unit) and the output down.
+        assert_eq!(nav(buy, 3_000_000_000, 5, 0, 101), Ok(33_333));
+        // The minimum fee applies while it exceeds the percentage.
+        assert_eq!(
+            nav(buy, 1_000_000_000, 5, 10_000, 1_000_000),
+            Ok(990_000_000)
+        );
+        assert_eq!(
+            nav(buy, 1_000_000_000, 5, 10_000, 40_000_000),
+            Ok(39_980_000_000)
+        );
+        // Nothing left after the fee, and an output below one unit.
+        assert_eq!(
+            nav(buy, 1_000_000_000, 5, 10_000, 10_000),
+            Err(PricingError::InvalidAmount)
+        );
+        assert_eq!(
+            nav(sell, 1_000_000_000, 0, 0, 999),
+            Err(PricingError::InvalidAmount)
+        );
+        assert_eq!(nav(sell, 1_000_000_000, 0, 0, 1_000), Ok(1));
+        assert_eq!(
+            nav(buy, 1_000_000_000, 0, 0, u64::MAX),
+            Err(PricingError::MathOverflow)
         );
     }
 

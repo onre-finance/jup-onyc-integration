@@ -35,12 +35,15 @@ const FEE: u8 = 0;
 const PROCEEDS: u8 = 1;
 const LIQUIDITY: u8 = 2;
 const HAIRCUT: u8 = 4;
+const NAV: u8 = 0;
 const PROP_AMM: u8 = 1;
 const PERMISSIONLESS: u8 = 1;
 const INSTANT: u8 = 0;
 
 /// Instance ID of both OfferConfigs. Chosen by OnRe, so nothing may assume zero.
 const OFFER_INSTANCE: u64 = 7;
+/// Instance ID of the NAV OfferConfigs.
+const NAV_OFFER_INSTANCE: u64 = 8;
 
 pub fn vault(kind: u8, instance: u64) -> Pubkey {
     pda(&[b"vault", &[kind], &instance.to_le_bytes()])
@@ -53,6 +56,9 @@ fn fee_config(instance: u64) -> Pubkey {
 }
 fn quoter() -> Pubkey {
     pda(&[b"quoter", &[PROP_AMM], &0u64.to_le_bytes()])
+}
+pub fn nav_quoter() -> Pubkey {
+    pda(&[b"quoter", &[NAV], &0u64.to_le_bytes()])
 }
 pub fn prop_amm_state() -> Pubkey {
     pda(&[b"prop_amm", quoter().as_ref()])
@@ -94,6 +100,15 @@ pub enum Side {
     Sell,
 }
 
+/// Custody and pressure link of a NAV offer. Every part is optional for a buy.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Nav {
+    /// Records its trades in the pair's Prop AMM state
+    pub linked: bool,
+    pub source: Option<Pubkey>,
+    pub destination: Option<Pubkey>,
+}
+
 pub struct V6 {
     pub ctx: MintOfferCtx,
     pub asset: Pubkey,
@@ -105,6 +120,8 @@ pub struct V6 {
     pub most_compute: u64,
     /// The offers' Pricer; the canonical one unless a test selects another
     offer_pricer: u64,
+    /// Which offers, by `Side`, are NAV offers instead of Prop AMM ones
+    nav: [Option<Nav>; 2],
     setup: Setup,
 }
 
@@ -130,22 +147,15 @@ impl V6 {
             largest_tx: (0, 0),
             most_compute: 0,
             offer_pricer: 0,
+            nav: [None; 2],
             setup,
         };
         if setup.asset_2022 {
             f.create_asset_2022();
         }
-        let (asset, onyc) = (f.asset, f.onyc());
-        let offer = |input: Pubkey, output: Pubkey| {
-            pda(&[
-                b"offer_config",
-                input.as_ref(),
-                output.as_ref(),
-                &OFFER_INSTANCE.to_le_bytes(),
-            ])
-        };
-        f.buy_offer = offer(asset, onyc);
-        f.sell_offer = offer(onyc, asset);
+        let asset = f.asset;
+        f.buy_offer = f.offer_address(Side::Buy, OFFER_INSTANCE);
+        f.sell_offer = f.offer_address(Side::Sell, OFFER_INSTANCE);
 
         f.transfer_mint_authority();
         if setup.buffer {
@@ -718,6 +728,19 @@ impl V6 {
 
     /// Pricer, quoter, pressure, fee, proceeds and custody references of an offer.
     fn component_accounts(&self, side: Side, fee_instance: u64) -> Vec<AccountMeta> {
+        if let Some(nav) = self.nav[side as usize] {
+            let optional = |key: Option<Pubkey>| r(key.unwrap_or(ONRE_PROGRAM_ID));
+            return vec![
+                r(self.pricer_instance(self.offer_pricer)),
+                r(nav_quoter()),
+                optional(nav.linked.then(prop_amm_state)),
+                r(fee_config(fee_instance)),
+                r(vault(PROCEEDS, 0)),
+                optional(nav.source),
+                optional(nav.destination),
+                optional(None), // only Prop AMM sells retain a haircut
+            ];
+        }
         let inventory = self.setup.onyc_inventory.map(|_| vault(LIQUIDITY, 1));
         self.components_with_custody(side, fee_instance, liquidity_vault(), inventory)
     }
@@ -749,20 +772,78 @@ impl V6 {
 
     fn create_offers(&mut self) {
         for side in [Side::Buy, Side::Sell] {
-            let (input, output) = self.mints(side);
-            let mut accounts = vec![
-                r(input),
-                r(output),
-                r(self.managed_token()),
-                r(pda(&[b"managed_token", self.asset.as_ref()])),
-            ];
-            accounts.extend(self.component_accounts(side, side as u64));
-            accounts.push(w(self.offer(side)));
-            let mut args = OFFER_INSTANCE.to_le_bytes().to_vec();
-            args.extend([PERMISSIONLESS, INSTANT]);
-            let accounts = self.paid_by_boss(accounts);
-            self.admin("create_offer_config", &args, accounts);
+            self.create_offer(side, OFFER_INSTANCE);
         }
+    }
+
+    fn create_offer(&mut self, side: Side, instance: u64) {
+        let (input, output) = self.mints(side);
+        let mut accounts = vec![
+            r(input),
+            r(output),
+            r(self.managed_token()),
+            r(pda(&[b"managed_token", self.asset.as_ref()])),
+        ];
+        accounts.extend(self.component_accounts(side, side as u64));
+        accounts.push(w(self.offer(side)));
+        let mut args = instance.to_le_bytes().to_vec();
+        args.extend([PERMISSIONLESS, INSTANT]);
+        let accounts = self.paid_by_boss(accounts);
+        self.admin("create_offer_config", &args, accounts);
+    }
+
+    fn offer_address(&self, side: Side, instance: u64) -> Pubkey {
+        let (input, output) = self.mints(side);
+        pda(&[
+            b"offer_config",
+            input.as_ref(),
+            output.as_ref(),
+            &instance.to_le_bytes(),
+        ])
+    }
+
+    fn create_nav_quoter(&mut self) {
+        if self.ctx.svm.get_account(&nav_quoter()).is_none() {
+            let mut args = vec![NAV];
+            args.extend_from_slice(&0u64.to_le_bytes());
+            let accounts = self.paid_by_boss(vec![w(nav_quoter())]);
+            self.admin("create_quoter", &args, accounts);
+        }
+    }
+
+    /// Creates a permissionless NAV offer and routes `side` through it. The Prop AMM
+    /// offer of that side stays on chain, unused.
+    pub fn use_nav_offer(&mut self, side: Side, nav: Nav) {
+        self.create_nav_quoter();
+        self.nav[side as usize] = Some(nav);
+        let offer = self.offer_address(side, NAV_OFFER_INSTANCE);
+        match side {
+            Side::Buy => self.buy_offer = offer,
+            Side::Sell => self.sell_offer = offer,
+        }
+        self.create_offer(side, NAV_OFFER_INSTANCE);
+    }
+
+    /// OnRe turns the current offer of `side` into a NAV offer, or changes its custody.
+    pub fn set_offer_nav(&mut self, side: Side, nav: Nav) {
+        self.create_nav_quoter();
+        self.nav[side as usize] = Some(nav);
+        self.set_offer_fee(side, side as u64);
+    }
+
+    /// OnRe attaches or detaches a NAV offer's pressure state.
+    pub fn set_nav_link(&mut self, side: Side, linked: bool) {
+        self.nav[side as usize]
+            .as_mut()
+            .expect("a NAV offer")
+            .linked = linked;
+        let state = if linked {
+            prop_amm_state()
+        } else {
+            ONRE_PROGRAM_ID
+        };
+        let accounts = self.signed_by_boss(vec![w(self.offer(side)), r(nav_quoter()), r(state)]);
+        self.admin("set_offer_pressure_state", &[], accounts);
     }
 
     pub fn offer(&self, side: Side) -> Pubkey {

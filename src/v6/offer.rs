@@ -9,7 +9,7 @@ use crate::constants::*;
 use crate::errors::OnreError;
 use crate::state::State;
 use crate::token_info::TokenInfo;
-use onre_pricing::modular::{self, Direction, QuoteParams};
+use onre_pricing::modular::{self, Direction, NavParams, QuoteParams};
 use onre_pricing::{calculate_step_price_at, find_active_vector_at, PriceVector, PricingError};
 use solana_account::Account;
 use solana_instruction::{AccountMeta, Instruction};
@@ -36,7 +36,7 @@ pub enum ModularStatus {
     PricerDisabled,
     QuoterDisabled,
     FeeConfigDisabled,
-    /// The offer uses a quoter other than the Prop AMM
+    /// The offer uses a Prop AMM quoter without its pressure state
     UnsupportedQuoter,
     /// Neither the program nor its configured multisig is the managed mint's authority
     ProgramNotMintAuthority,
@@ -46,8 +46,8 @@ pub enum ModularStatus {
     TransferFeeUnsupported,
     /// A Token-2022 mint is paused, which stops all its transfers, mints and burns
     TokenPaused,
-    /// The token account of a vault this offer pays from or prices against is frozen.
-    /// A buy that needs no refill would still execute with a frozen destination.
+    /// The token account of a sell's source vault, or of a buy's source or destination
+    /// vault, is frozen. A buy that needs no refill would still execute with a frozen destination.
     VaultFrozen,
 }
 
@@ -404,7 +404,7 @@ impl ModularOffer {
             ModularStatus::QuoterDisabled
         } else if !d.fee.enabled {
             ModularStatus::FeeConfigDisabled
-        } else if d.quoter.kind != QuoterKind::PropAmm || d.prop_amm.is_none() {
+        } else if d.quoter.kind == QuoterKind::PropAmm && d.prop_amm.is_none() {
             ModularStatus::UnsupportedQuoter
         } else if self.managed(d).authority != Some(authority) {
             ModularStatus::ProgramNotMintAuthority
@@ -435,13 +435,13 @@ impl ModularOffer {
             return Ok(None);
         }
         let d = self.data()?;
-        let (Some(prop_amm), Some(excluded)) = (d.prop_amm, d.excluded_supply) else {
+        let Some(excluded) = d.excluded_supply else {
             return Ok(None);
         };
         // The local clock may lag the cluster clock that wrote these timestamps, which
         // the program never sees in its future.
         let time = time
-            .max(prop_amm.pressure.epoch_start)
+            .max(d.prop_amm.map_or(0, |state| state.pressure.epoch_start))
             .max(d.buffer.map_or(0, |buffer| buffer.last_accrual));
 
         let supply = self.managed(d).token.supply;
@@ -453,23 +453,40 @@ impl ModularOffer {
         let quoted = (|| {
             let (_, price) = price_at(&d.pricer.vectors, time)?;
             let (canonical, canonical_price) = price_at(&d.canonical_pricer.vectors, time)?;
-            let out = modular::calculate_amount_out(
-                amount,
-                time,
-                &QuoteParams {
-                    direction: c.direction,
-                    price,
-                    canonical_price,
-                    fee_bps: d.fee.basis_points,
-                    min_fee: d.fee.minimum_fee_amount,
-                    asset_decimals,
-                    managed_decimals,
-                    circulating_supply: supply.saturating_sub(excluded),
-                    liquidity: d.liquidity.amount,
-                    curve_target_bps: d.curve_target_bps,
-                    pressure: prop_amm.pressure,
-                },
-            )?;
+            let (fee_bps, min_fee) = (d.fee.basis_points, d.fee.minimum_fee_amount);
+            let out = match (d.quoter.kind, d.prop_amm) {
+                (QuoterKind::PropAmm, Some(prop_amm)) => modular::calculate_amount_out(
+                    amount,
+                    time,
+                    &QuoteParams {
+                        direction: c.direction,
+                        price,
+                        canonical_price,
+                        fee_bps,
+                        min_fee,
+                        asset_decimals,
+                        managed_decimals,
+                        circulating_supply: supply.saturating_sub(excluded),
+                        liquidity: d.liquidity.amount,
+                        curve_target_bps: d.curve_target_bps,
+                        pressure: prop_amm.pressure,
+                    },
+                )?,
+                // `status` already refused this combination.
+                (QuoterKind::PropAmm, None) => return Err(PricingError::InsufficientLiquidity),
+                // A linked pressure state records the trade but does not price it.
+                (QuoterKind::Nav, _) => modular::calculate_nav_amount_out(
+                    amount,
+                    &NavParams {
+                        direction: c.direction,
+                        price,
+                        fee_bps,
+                        min_fee,
+                        asset_decimals,
+                        managed_decimals,
+                    },
+                )?,
+            };
             let accrued = match d.buffer {
                 Some(buffer) => modular::gross_buffer_accrual(
                     buffer.previous_supply,
@@ -508,7 +525,8 @@ impl ModularOffer {
         let trade_fits = match (c.direction, d.buy_inventory) {
             (Direction::Buy, None) => mints_fit(out, supply.saturating_add(accrued)),
             (Direction::Buy, Some(inventory)) => out <= inventory.amount,
-            (Direction::Sell, _) => true,
+            // The curve already rejects a Prop AMM sell above the balance.
+            (Direction::Sell, _) => out <= d.liquidity.amount,
         };
         Ok((mints_fit(accrued, supply) && trade_fits).then_some(out))
     }
