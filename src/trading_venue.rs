@@ -72,7 +72,8 @@ pub enum VenueStatus {
     PricerDisabled,
     QuoterDisabled,
     FeeConfigDisabled,
-    /// Neither a Prop AMM sell nor a NAV buy, or not priced by the canonical Pricer
+    /// Neither a Prop AMM sell nor a NAV buy, not priced by the canonical Pricer, or a sell
+    /// for an asset with more decimals than ONyc
     UnsupportedRoute,
     /// Neither the program nor its configured multisig is the managed mint's authority
     ProgramNotMintAuthority,
@@ -82,8 +83,10 @@ pub enum VenueStatus {
     TransferFeeUnsupported,
     /// A Token-2022 mint is paused, which stops all its transfers, mints and burns
     TokenPaused,
-    /// The token account of the source or destination vault is frozen. A buy that needs no
-    /// refill would still execute with a frozen destination.
+    /// A Token-2022 mint calls a hook program on transfers
+    TransferHookUnsupported,
+    /// An OnRe token account that a swap can go through is frozen. A swap that happens to
+    /// move nothing through it, such as a buy without a refill, would still execute.
     VaultFrozen,
 }
 
@@ -159,6 +162,8 @@ struct Loaded {
 pub struct OnreVenue {
     key: Pubkey,
     offer: OfferConfig,
+    /// From the FeeConfig, once that was read
+    fee_vault: Option<Pubkey>,
     loaded: Option<Loaded>,
 }
 
@@ -171,6 +176,7 @@ impl FromAccount for OnreVenue {
         Ok(Self {
             key: *pubkey,
             offer,
+            fee_vault: None,
             loaded: None,
         })
     }
@@ -226,19 +232,49 @@ impl OnreVenue {
         pda(&[SEED_PRICER, mint.as_ref(), &[0], &[0; 8]])
     }
 
-    /// The configured vaults, each with the mint it holds.
-    fn custody(&self) -> impl Iterator<Item = (Pubkey, Pubkey)> {
-        let c = &self.offer;
+    /// Reserve, management and performance vaults of the legacy and the per-mint BUFFER.
+    fn buffer_vaults(&self) -> [[Pubkey; 3]; 2] {
+        let mint = self.offer.managed_mint();
+        let mint = mint.as_ref();
         [
-            c.source_vault.map(|vault| (vault, c.token_out_mint)),
-            c.destination_vault.map(|vault| (vault, c.token_in_mint)),
+            [
+                pda(&[SEED_RESERVE_VAULT_AUTHORITY]),
+                pda(&[SEED_CONFIGURABLE_VAULT, SEED_MANAGEMENT_FEE_VAULT]),
+                pda(&[SEED_CONFIGURABLE_VAULT, SEED_PERFORMANCE_FEE_VAULT]),
+            ],
+            [
+                pda(&[SEED_BUFFER_RESERVE, mint]),
+                pda(&[SEED_BUFFER_MANAGEMENT, mint]),
+                pda(&[SEED_BUFFER_PERFORMANCE, mint]),
+            ],
         ]
-        .into_iter()
-        .flatten()
     }
 
-    /// Accounts to watch, all derived from the OfferConfig. OnRe can replace an offer's
-    /// components, so ask again after every `update_state`.
+    /// Owner and mint of the token accounts the offer trades through, besides the user's,
+    /// the fee vault's and the BUFFER's.
+    fn custody(&self) -> Vec<(Pubkey, Pubkey)> {
+        let c = &self.offer;
+        let intermediary = pda(&[SEED_PERMISSIONLESS_AUTHORITY]);
+        let mut custody = vec![
+            (intermediary, c.token_in_mint),
+            (intermediary, c.token_out_mint),
+        ];
+        custody.extend(c.source_vault.map(|vault| (vault, c.token_out_mint)));
+        custody.extend(
+            [
+                c.is_buy.then_some(c.proceeds_vault),
+                c.destination_vault,
+                c.haircut_vault,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|vault| (vault, c.token_in_mint)),
+        );
+        custody
+    }
+
+    /// Accounts to watch. OnRe can replace an offer's components, and the fee vault is only
+    /// known after the first `update_state`, so ask again after every one.
     pub fn get_required_pubkeys_for_update(&self) -> Vec<Pubkey> {
         let c = &self.offer;
         let managed = c.managed_mint();
@@ -258,8 +294,17 @@ impl OnreVenue {
         ];
         keys.extend(c.pressure_state);
         keys.extend(c.source_vault);
+        keys.extend(self.fee_vault);
+        let mut holders = self.custody();
+        holders.extend(self.fee_vault.map(|vault| (vault, c.token_in_mint)));
+        holders.extend(
+            self.buffer_vaults()
+                .as_flattened()
+                .iter()
+                .map(|v| (*v, managed)),
+        );
         // For both token programs, since the mints may not be loaded yet.
-        for (vault, mint) in self.custody() {
+        for (vault, mint) in holders {
             for program in [TOKEN_PROGRAM, TOKEN_22_PROGRAM] {
                 keys.push(get_associated_token_address_with_program_id(
                     &vault, &mint, &program,
@@ -290,6 +335,9 @@ impl OnreVenue {
                 .filter_map(|(key, account)| Some((*key, account?)))
                 .collect();
             self.offer = required(&accounts, self.key, OfferConfig::load)?;
+            if let Some(fee) = optional(&accounts, self.offer.fee_config, FeeConfig::load)? {
+                self.fee_vault = Some(fee.fee_vault);
+            }
             if self.get_required_pubkeys_for_update() == keys {
                 self.loaded = Some(self.load(&accounts)?);
                 return Ok(());
@@ -314,6 +362,8 @@ impl OnreVenue {
         let pricer = required(accounts, c.pricer, Pricer::load)?;
         let quoter = required(accounts, c.quoter, Quoter::load)?;
         let fee = required(accounts, c.fee_config, FeeConfig::load)?;
+        // Always exists, so its absence means that the cache does not hold it yet.
+        required(accounts, fee.fee_vault, |_| Some(()))?;
         let prop_amm = c
             .pressure_state
             .map(|key| required(accounts, key, load_prop_amm))
@@ -343,7 +393,17 @@ impl OnreVenue {
         let (token_in, token_out) = (mint(c.token_in_mint)?, mint(c.token_out_mint)?);
 
         let (mut inventory, mut frozen) = (c.source_vault.map(|_| 0), false);
-        for (vault, mint) in self.custody() {
+        let mut custody = self.custody();
+        if fee.basis_points > 0 || fee.minimum > 0 {
+            custody.push((fee.fee_vault, c.token_in_mint));
+        }
+        if let Some(buffer) = &buffer {
+            let vaults = self.buffer_vaults()[usize::from(state.per_mint_buffer)];
+            for (vault, mints) in vaults.into_iter().zip(buffer.mints_to) {
+                custody.extend(mints.then_some((vault, managed)));
+            }
+        }
+        for (vault, mint) in custody {
             let is_output = mint == token_out.pubkey;
             let key = if is_output { token_out } else { token_in }.ata(&vault);
             // A missing account holds zero, as on chain.
@@ -355,7 +415,7 @@ impl OnreVenue {
                     .map_err(|_| OnreError::DeserializationFailed(key))?
                     .base;
             frozen |= holding.is_frozen();
-            if is_output {
+            if is_output && Some(vault) == c.source_vault {
                 inventory = Some(holding.amount);
             }
         }
@@ -386,7 +446,11 @@ impl OnreVenue {
             VenueStatus::QuoterDisabled
         } else if !fee.enabled {
             VenueStatus::FeeConfigDisabled
-        } else if quoter.is_prop_amm == c.is_buy || c.pricer != self.canonical_pricer() {
+        } else if quoter.is_prop_amm == c.is_buy
+            || c.pricer != self.canonical_pricer()
+            // `onre-pricing` rounds the TVL target of such an asset unlike the program.
+            || !c.is_buy && token_out.decimals > token_in.decimals
+        {
             VenueStatus::UnsupportedRoute
         } else if managed_info.mint_authority != Some(mint_authority) {
             VenueStatus::ProgramNotMintAuthority
@@ -394,6 +458,8 @@ impl OnreVenue {
             VenueStatus::SupplyExclusionsMissing
         } else if token_in.charges_fee || token_out.charges_fee {
             VenueStatus::TransferFeeUnsupported
+        } else if token_in.has_transfer_hook || token_out.has_transfer_hook {
+            VenueStatus::TransferHookUnsupported
         } else if token_in.paused || token_out.paused {
             VenueStatus::TokenPaused
         } else if frozen {
@@ -570,7 +636,9 @@ impl OnreVenue {
         let c = &self.offer;
         let (token_in, token_out) = (l.token_in, l.token_out);
         let managed = if c.is_buy { token_out } else { token_in };
-        let managed_ata = |seeds: &[&[u8]]| managed.ata(&pda(seeds));
+        let [legacy_buffer, buffer] = self
+            .buffer_vaults()
+            .map(|vaults| vaults.map(|vault| managed.ata(&vault)));
 
         let read = |key| AccountMeta::new_readonly(key, false);
         let write = |key| AccountMeta::new(key, false);
@@ -606,20 +674,14 @@ impl OnreVenue {
             write(l.managed_token.market_stats.unwrap_or(singleton_stats)),
             write(singleton_stats),
             read(pda(&[SEED_SUPPLY_EXCLUSIONS, mint])),
-            write(managed_ata(&[SEED_BUFFER_RESERVE, mint])),
-            write(managed_ata(&[SEED_BUFFER_MANAGEMENT, mint])),
-            write(managed_ata(&[SEED_BUFFER_PERFORMANCE, mint])),
+            write(buffer[0]),
+            write(buffer[1]),
+            write(buffer[2]),
             read_opt(l.managed_token.mint_multisig),
             write(pda(&[SEED_BUFFER_STATE])),
-            write(managed_ata(&[SEED_RESERVE_VAULT_AUTHORITY])),
-            write(managed_ata(&[
-                SEED_CONFIGURABLE_VAULT,
-                SEED_MANAGEMENT_FEE_VAULT,
-            ])),
-            write(managed_ata(&[
-                SEED_CONFIGURABLE_VAULT,
-                SEED_PERFORMANCE_FEE_VAULT,
-            ])),
+            write(legacy_buffer[0]),
+            write(legacy_buffer[1]),
+            write(legacy_buffer[2]),
             read(SYSVAR_INSTRUCTIONS),
             AccountMeta::new(user, true),
             read(token_in.token_program),

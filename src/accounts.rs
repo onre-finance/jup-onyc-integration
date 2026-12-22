@@ -246,6 +246,8 @@ pub struct Buffer {
     pub gross_apr: u64,
     pub previous_supply: u64,
     pub last_accrual: u64,
+    /// Whether the reserve, management and performance vaults can receive an accrual
+    pub mints_to: [bool; 3],
 }
 
 impl Buffer {
@@ -256,6 +258,7 @@ impl Buffer {
             gross_apr: d.u64(32),
             previous_supply: d.u64(40),
             last_accrual: d.time(61)?,
+            mints_to: [d.u64(32) > 0, d.u16(48) > 0, d.u16(50) > 0],
         })
     }
 
@@ -266,6 +269,7 @@ impl Buffer {
             previous_supply: d.u64(128),
             last_accrual: d.time(144)?,
             gross_apr: d.u64(152),
+            mints_to: [d.u64(152) > 0, d.u16(160) > 0, d.u16(162) > 0],
         })
     }
 }

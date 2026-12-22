@@ -8,6 +8,7 @@ mod program;
 pub use program::*;
 
 use litesvm::types::{FailedTransactionMetadata, TransactionMetadata};
+use onre_pricing::PriceVector;
 use onre_titan::constants::*;
 use onre_titan::errors::{classify_program_error, ExpectedFailure};
 use onre_titan::trading_venue::{FromAccount, QuoteRequest, QuoteResult, SwapType, VenueStatus};
@@ -24,7 +25,9 @@ use spl_associated_token_account::{
     get_associated_token_address_with_program_id,
     instruction::create_associated_token_account_idempotent,
 };
-use spl_token_2022::extension::{pausable, transfer_fee, ExtensionType, StateWithExtensions};
+use spl_token_2022::extension::{
+    pausable, transfer_fee, transfer_hook, ExtensionType, StateWithExtensions,
+};
 use spl_token_2022::instruction::AuthorityType;
 
 pub const ONYC: u64 = 1_000_000_000;
@@ -97,7 +100,7 @@ impl Default for Setup {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Side {
     /// Asset in, ONyc out, on a NAV offer
     Buy,
@@ -255,6 +258,11 @@ impl Fixture {
 
     pub fn venue(&self, side: Side) -> OnreVenue {
         let mut venue = self.unloaded_venue(side);
+        // The cache only holds the listed keys, and the fee vault's need the FeeConfig.
+        assert!(matches!(
+            self.refresh(&mut venue),
+            Err(onre_titan::errors::OnreError::NoAccountFound(_))
+        ));
         self.refresh(&mut venue).expect("update_state");
         venue
     }
@@ -384,7 +392,7 @@ impl Fixture {
     /// v0 transaction with every non-signer account in one lookup table, as a router
     /// would send it. Checks the wire size and account-lock limits.
     #[allow(clippy::result_large_err)]
-    fn send_swap(
+    pub fn send_swap(
         &mut self,
         ix: Instruction,
     ) -> Result<TransactionMetadata, FailedTransactionMetadata> {
@@ -507,11 +515,11 @@ impl Fixture {
     pub fn managed_buffer(&self) -> Pubkey {
         pda(&[b"buffer", self.onyc().as_ref()])
     }
-    fn managed_buffer_vaults(&self) -> [Pubkey; 3] {
+    pub fn managed_buffer_vaults(&self) -> [Pubkey; 3] {
         ["buffer_reserve", "buffer_management", "buffer_performance"]
             .map(|seed| pda(&[seed.as_bytes(), self.onyc().as_ref()]))
     }
-    fn legacy_buffer_vaults(&self) -> [Pubkey; 3] {
+    pub fn legacy_buffer_vaults(&self) -> [Pubkey; 3] {
         [
             pda(&[b"reserve_vault_authority"]),
             pda(&[b"configurable_vault", b"management_fee"]),
@@ -528,6 +536,7 @@ impl Fixture {
         let len = ExtensionType::try_calculate_account_len::<spl_token_2022::state::Mint>(&[
             ExtensionType::TransferFeeConfig,
             ExtensionType::Pausable,
+            ExtensionType::TransferHook,
         ])
         .unwrap();
         self.ctx
@@ -556,6 +565,14 @@ impl Fixture {
             )
             .unwrap(),
             pausable::instruction::initialize(&TOKEN_22_PROGRAM, &self.asset, &boss).unwrap(),
+            // An authority but no program, like USDG
+            transfer_hook::instruction::initialize(
+                &TOKEN_22_PROGRAM,
+                &self.asset,
+                Some(boss),
+                None,
+            )
+            .unwrap(),
             spl_token_2022::instruction::initialize_mint2(
                 &TOKEN_22_PROGRAM,
                 &self.asset,
@@ -580,6 +597,14 @@ impl Fixture {
         )
         .unwrap();
         self.send_admin(&[ix], "set_transfer_fee");
+    }
+
+    pub fn set_asset_transfer_hook(&mut self, program: Option<Pubkey>) {
+        let boss = self.ctx.payer.pubkey();
+        let ix =
+            transfer_hook::instruction::update(&TOKEN_22_PROGRAM, &self.asset, &boss, &[], program)
+                .unwrap();
+        self.send_admin(&[ix], "set the transfer hook");
     }
 
     /// Mints the asset into `owner`'s ATA, creating it if needed.
@@ -631,6 +656,12 @@ impl Fixture {
         ]);
         self.admin("initialize_buffer", &[], accounts);
 
+        self.admin_legacy_buffer("set_buffer_gross_apr", &200_000u64.to_le_bytes());
+    }
+
+    /// `set_buffer_gross_apr` or `set_buffer_fee_config`
+    pub fn admin_legacy_buffer(&mut self, name: &str, args: &[u8]) {
+        let onyc = self.onyc();
         let mut accounts = self.signed_by_boss(vec![]);
         accounts.extend([
             r(self.ctx.offer_pda),
@@ -639,14 +670,14 @@ impl Fixture {
             r(pda(&[b"mint_authority"])),
             w(pda(&[b"buffer_state"])),
         ]);
-        accounts.extend(self.onyc_atas(vaults));
+        accounts.extend(self.onyc_atas(self.legacy_buffer_vaults()));
         accounts.extend([
             r(TOKEN_PROGRAM),
             r(SYSTEM_PROGRAM),
             w(pda(&[b"market_stats"])),
             r(pda(&[b"circ_supply_excl_balance"])),
         ]);
-        self.admin("set_buffer_gross_apr", &200_000u64.to_le_bytes(), accounts);
+        self.admin(name, args, accounts);
     }
 
     fn register_onyc(&mut self) {
@@ -799,6 +830,37 @@ impl Fixture {
             w(self.pricer_instance(instance)),
         ]);
         self.admin("create_pricer", &args, accounts);
+    }
+
+    /// Schedules a vector on the canonical Pricer, after the BUFFER switch.
+    pub fn add_pricer_vector(&mut self, vector: PriceVector) {
+        let args: Vec<u8> = [
+            vector.start_time,
+            vector.base_time,
+            vector.base_price,
+            vector.apr,
+            vector.price_fix_duration,
+        ]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+        let accounts = self.signed_by_boss(vec![w(self.pricer())]);
+        self.admin("add_pricer_vector", &args, accounts);
+    }
+
+    /// Fees on the legacy BUFFER: 1% of APR for management, 10% for performance.
+    pub fn set_buffer_fees(&mut self) {
+        let mut args = [100u16.to_le_bytes(), 1_000u16.to_le_bytes()].concat();
+        args.push(0); // no high watermark
+        self.admin_legacy_buffer("set_buffer_fee_config", &args);
+    }
+
+    /// Creates and selects ONyc's own market stats account.
+    pub fn create_market_stats(&mut self) -> Pubkey {
+        let stats = pda(&[b"market_stats", self.onyc().as_ref()]);
+        let accounts = self.paid_by_boss(vec![w(self.managed_token()), w(stats)]);
+        self.admin("initialize_managed_token_market_stats", &[], accounts);
+        stats
     }
 
     /// `set_<component>_enabled`, all of which take `[component, state, boss]`.

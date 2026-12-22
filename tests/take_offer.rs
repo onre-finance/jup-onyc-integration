@@ -4,14 +4,17 @@
 mod common;
 
 use common::*;
+use onre_pricing::PriceVector;
 use onre_titan::constants::*;
 use onre_titan::errors::{ExpectedFailure, OnreError};
 use onre_titan::trading_venue::{AccountsCache, FromAccount, SwapType, VenueStatus};
 use onre_titan::OnreVenue;
 use solana_account::Account;
 use solana_pubkey::Pubkey;
+use solana_sdk::instruction::InstructionError;
 use solana_sdk::message::Message;
 use solana_sdk::signer::Signer;
+use solana_sdk::transaction::TransactionError;
 
 /// Compute limit the README recommends
 const RECOMMENDED_COMPUTE_UNITS: u64 = 500_000;
@@ -233,6 +236,68 @@ fn sells_are_exact_across_epoch_and_step_boundaries() {
 }
 
 #[test]
+fn prices_are_exact_across_vectors_and_intraday_steps() {
+    let mut f = Fixture::new(Setup::default());
+    f.advance(1);
+    f.switch_buffer(); // before it, ONyc's Pricer copies the legacy main offer
+    let now = f.now();
+    // Based before they start, with steps that divide neither a day nor each other.
+    let vectors = [
+        PriceVector {
+            start_time: now + 40_000,
+            base_time: now + 40_000 - 100_123,
+            base_price: 1_060_000_000,
+            apr: 150_000,
+            price_fix_duration: 5_000,
+        },
+        PriceVector {
+            start_time: now + 80_000,
+            base_time: now + 80_000 - 7_777,
+            base_price: 1_080_000_000,
+            apr: 90_000,
+            price_fix_duration: 7_000,
+        },
+    ];
+    for vector in vectors {
+        f.add_pricer_vector(vector);
+    }
+    let [first, second] = vectors;
+    for boundary in [
+        first.start_time,
+        first.base_time + 21 * 5_000,
+        first.base_time + 25 * 5_000,
+        second.start_time,
+        second.base_time + 2 * 7_000,
+        second.base_time + 15 * 7_000,
+    ] {
+        f.advance((boundary - 1 - f.now()) as i64);
+        let before = f.assert_exact(Side::Buy, 1_000 * USD);
+        f.assert_exact(Side::Sell, 100 * ONYC);
+        f.advance(1);
+        assert_eq!(f.now(), boundary);
+        // A higher NAV buys less ONyc.
+        assert!(f.assert_exact(Side::Buy, 1_000 * USD) < before);
+        f.assert_exact(Side::Sell, 100 * ONYC);
+    }
+}
+
+#[test]
+fn a_separate_market_stats_account_is_followed() {
+    let mut f = Fixture::new(Setup::default());
+    let stale = SIDES.map(|side| f.swap_ix(side, 10 * ONYC, 1));
+    let stats = f.create_market_stats();
+    for (side, stale) in SIDES.into_iter().zip(stale) {
+        assert_eq!(f.execute(side, stale), Err(ExpectedFailure::StaleAccounts));
+        let ix = f.swap_ix(side, 10 * ONYC, 1);
+        assert_eq!(
+            [ix.accounts[17].pubkey, ix.accounts[18].pubkey],
+            [stats, pda(&[b"market_stats"])]
+        );
+        f.assert_exact(side, 10 * ONYC);
+    }
+}
+
+#[test]
 fn untradable_amounts_are_not_offered() {
     let mut f = Fixture::new(Setup::default());
     // Within the vault balance, but so far past the wall that the haircut is 100%.
@@ -362,6 +427,19 @@ fn other_kinds_of_offers_are_unsupported() {
         f.update_offer(side, |c| c.pricer = 1);
         assert_eq!(f.status(side), VenueStatus::UnsupportedRoute);
         assert!(f.quote(side, 10 * ONYC).not_enough_liquidity);
+    }
+
+    // Selling for an asset with more decimals than ONyc.
+    let mut f = Fixture::new(Setup::default());
+    let mut mint = f.ctx.svm.get_account(&f.asset).unwrap();
+    for (decimals, status) in [
+        (9, VenueStatus::Active),
+        (10, VenueStatus::UnsupportedRoute),
+    ] {
+        mint.data[44] = decimals;
+        f.ctx.svm.set_account(f.asset, mint.clone()).unwrap();
+        assert_eq!(f.status(Side::Sell), status);
+        assert_eq!(f.status(Side::Buy), VenueStatus::Active);
     }
 }
 
@@ -707,7 +785,13 @@ fn every_kind_of_custody_is_exact() {
 fn first_time_users_get_exact_quotes_within_the_compute_limit() {
     let mut cases = vec![(Side::Sell, buy_setups()[0])];
     cases.extend(buy_setups().map(|setup| (Side::Buy, setup)));
-    for (side, setup) in cases {
+    // Plain, then with BUFFER fees and separate market stats, then also with the per-mint
+    // BUFFER and a mint multisig, which requires it.
+    let modes = [(false, false), (true, false), (true, true)];
+    for ((side, setup), (full, switched)) in cases
+        .into_iter()
+        .flat_map(|case| modes.map(|mode| (case, mode)))
+    {
         for asset_2022 in [false, true] {
             let mut f = Fixture::new(Setup {
                 asset_2022,
@@ -715,6 +799,15 @@ fn first_time_users_get_exact_quotes_within_the_compute_limit() {
                 ..Setup::default()
             });
             set_up_buy(&mut f, setup);
+            if full {
+                f.set_buffer_fees();
+                f.create_market_stats();
+            }
+            if switched {
+                f.advance(1);
+                f.switch_buffer();
+                f.enable_mint_multisig();
+            }
             // The first swap ever: neither the user's output account nor any of the
             // intermediary, fee, proceeds and haircut accounts exist.
             let (input, output) = f.mints(side);
@@ -731,14 +824,16 @@ fn first_time_users_get_exact_quotes_within_the_compute_limit() {
                 f.remove_token_account(owner, mint);
             }
             let amount = 1_000 * if output == f.onyc() { USD } else { ONYC };
+            f.advance(3_600); // the BUFFER accrues
             let out = f.assert_exact(side, amount);
             assert_eq!(f.balance(user, output), out);
             let first = f.most_compute;
             f.most_compute = 0;
+            f.advance(3_600);
             f.assert_exact(side, amount);
             println!(
-                "{side:?} {setup:?} Token-2022 {asset_2022}: first {first} CU, then {} CU",
-                f.most_compute
+                "{side:?} {full} {switched}: first {first} CU, then {} CU, (bytes, accounts) {:?}",
+                f.most_compute, f.largest_tx
             );
             assert!(first.max(f.most_compute) < RECOMMENDED_COMPUTE_UNITS);
         }
@@ -823,6 +918,122 @@ fn a_frozen_vault_account_is_not_quotable() {
     }
     f.assert_exact(Side::Buy, 100 * USD);
     f.assert_exact(Side::Sell, 100 * ONYC);
+}
+
+/// Every other token account OnRe's side of a swap uses, in both BUFFER modes.
+#[test]
+fn only_frozen_accounts_a_swap_uses_stop_its_route() {
+    for switched in [false, true] {
+        // Below its refill target, so every buy also deposits into the asset vault.
+        let mut f = Fixture::new(Setup {
+            liquidity: 10_000 * USD,
+            ..Setup::default()
+        });
+        f.set_buffer_fees();
+        if switched {
+            f.advance(1);
+            f.switch_buffer();
+        }
+        let (asset, onyc) = (f.asset, f.onyc());
+        let (buy, sell) = ((Side::Buy, 100 * USD), (Side::Sell, 100 * ONYC));
+        // A first swap each way creates all accounts.
+        f.assert_exact(buy.0, buy.1);
+        f.assert_exact(sell.0, sell.1);
+        create_token_account(&mut f.ctx.svm, &onyc, &vault(1, 0), 0);
+
+        let permissionless = pda(&[b"permissionless-1"]);
+        let mut cases = vec![
+            (permissionless, asset, vec![buy, sell]),
+            (permissionless, onyc, vec![buy, sell]),
+            (vault(0, 0), asset, vec![buy]),
+            (vault(0, 0), onyc, vec![sell]),
+            (vault(1, 0), asset, vec![buy]),
+            // Sells have no proceeds.
+            (vault(1, 0), onyc, vec![]),
+            (vault(4, 0), onyc, vec![sell]),
+            (liquidity_vault(), asset, vec![buy, sell]),
+        ];
+        let active = if switched {
+            // The legacy vaults no longer receive anything.
+            cases.extend(f.legacy_buffer_vaults().map(|v| (v, onyc, vec![])));
+            f.managed_buffer_vaults()
+        } else {
+            f.legacy_buffer_vaults()
+        };
+        cases.extend(active.map(|vault| (vault, onyc, vec![buy, sell])));
+
+        for (owner, mint, blocked) in cases {
+            f.set_frozen(owner, mint, true);
+            for (side, amount) in [buy, sell] {
+                // The BUFFER only mints once time has passed.
+                f.advance(601);
+                if blocked.contains(&(side, amount)) {
+                    let ix = f.swap_ix(side, amount, 1);
+                    let failure = f.execute_raw(side, ix);
+                    assert_eq!(failure, Err(ACCOUNT_FROZEN), "{side:?} {owner} {mint}");
+                    assert_eq!(f.status(side), VenueStatus::VaultFrozen);
+                    assert!(f.quote(side, amount).not_enough_liquidity);
+                } else {
+                    f.assert_exact(side, amount);
+                }
+            }
+            f.set_frozen(owner, mint, false);
+        }
+        if switched {
+            continue;
+        }
+
+        // Without a fee or an accrual, nothing goes to these vaults.
+        let [reserve, management, performance] = active;
+        f.create_fee_config(9, 6, 0, 0);
+        f.update_offer(Side::Buy, |c| c.fee = 9);
+        f.admin_legacy_buffer("set_buffer_gross_apr", &0u64.to_le_bytes());
+        f.set_frozen(vault(0, 0), asset, true);
+        f.set_frozen(reserve, onyc, true);
+        f.advance(601);
+        f.assert_exact(buy.0, buy.1);
+        f.assert_exact(sell.0, sell.1);
+        f.set_frozen(reserve, onyc, false);
+        f.admin_legacy_buffer("set_buffer_gross_apr", &200_000u64.to_le_bytes());
+        f.admin_legacy_buffer("set_buffer_fee_config", &[0; 5]);
+        f.set_frozen(management, onyc, true);
+        f.set_frozen(performance, onyc, true);
+        f.advance(601);
+        f.assert_exact(buy.0, buy.1);
+        f.assert_exact(sell.0, sell.1);
+    }
+}
+
+#[test]
+fn a_transfer_hook_is_only_supported_without_a_program() {
+    let mut f = Fixture::new(Setup {
+        asset_2022: true,
+        ..Setup::default()
+    });
+    for side in SIDES {
+        // The harness mint has the extension with an authority but no program.
+        f.assert_exact(side, 10 * ONYC);
+        let mut venue = f.venue(side);
+        f.set_asset_transfer_hook(Some(Pubkey::new_unique()));
+        f.refresh(&mut venue).unwrap();
+        assert_eq!(
+            venue.status().unwrap(),
+            VenueStatus::TransferHookUnsupported
+        );
+        assert!(f.quote(side, 10 * ONYC).not_enough_liquidity);
+        let ix = f.swap_ix(side, 10 * ONYC, 1);
+        let failure = f.send_swap(ix).unwrap_err();
+        assert!(
+            matches!(
+                failure.err,
+                TransactionError::InstructionError(1, InstructionError::MissingAccount)
+            ),
+            "{:?}",
+            failure.err
+        );
+        f.set_asset_transfer_hook(None);
+        f.assert_exact(side, 10 * ONYC);
+    }
 }
 
 #[test]

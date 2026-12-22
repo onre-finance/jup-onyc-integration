@@ -3,8 +3,8 @@ use solana_pubkey::Pubkey;
 use spl_associated_token_account::get_associated_token_address_with_program_id;
 use spl_token_2022::{
     extension::{
-        pausable::PausableConfig, transfer_fee::TransferFeeConfig, BaseStateWithExtensions,
-        StateWithExtensions,
+        pausable::PausableConfig, transfer_fee::TransferFeeConfig, transfer_hook::TransferHook,
+        BaseStateWithExtensions, StateWithExtensions,
     },
     state::Mint,
 };
@@ -21,6 +21,8 @@ pub struct TokenInfo {
     pub mint_authority: Option<Pubkey>,
     /// Token-2022 charges a transfer fee now or from a scheduled epoch
     pub charges_fee: bool,
+    /// Token-2022 calls a hook program on transfers, whose accounts OnRe does not pass
+    pub has_transfer_hook: bool,
     /// Token-2022 transfers, mints and burns are paused
     pub paused: bool,
 }
@@ -48,6 +50,10 @@ impl TokenInfo {
             supply: mint.base.supply,
             mint_authority: mint.base.mint_authority.into(),
             charges_fee,
+            // The extension alone, without a program, has no effect.
+            has_transfer_hook: mint
+                .get_extension::<TransferHook>()
+                .is_ok_and(|hook| Option::<Pubkey>::from(hook.program_id).is_some()),
             paused: mint
                 .get_extension::<PausableConfig>()
                 .is_ok_and(|config| config.paused.into()),
