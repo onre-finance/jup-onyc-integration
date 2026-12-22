@@ -38,8 +38,10 @@ let ix = venue.generate_swap_instruction(request, user, minimum_amount_out, now 
    `update_state` when any of them changes. OnRe can replace an offer's Pricer, Quoter,
    FeeConfig, pressure state and vaults, so ask for the keys again after every update. If
    the cache does not hold a replaced component yet, the update fails with
-   `NoAccountFound` and the new keys are then listed. After a failed update the venue
-   returns `NotInitialized` instead of using older data.
+   `NoAccountFound` and the new keys are then listed. The first update of a new venue does
+   the same if the cache holds only the listed accounts, because the fee vault's address is
+   stored in the FeeConfig. Just update again with the new keys. After a failed update the
+   venue returns `NotInitialized` instead of using older data.
    The list includes the Clock sysvar, which tells whether a removed Token-2022 transfer
    fee has stopped applying. It changes every slot and need not trigger an update by
    itself; an old value only keeps such a mint disabled for longer.
@@ -82,6 +84,10 @@ non-linear:
 
 The output never decreases with size, up to the cap.
 
+NAV rises in steps, so a buy that is quoted just before a step and executes after it pays
+less than quoted. Leave some slippage below the quote, or set the `deadline` before the
+next step.
+
 ### Sells
 
 The NAV value of the ONyc, less the fee, may not exceed the asset balance of the offer's
@@ -104,18 +110,29 @@ setup.
 ## Status and errors
 
 `status()` tells why an offer cannot be routed: the kill switch, a disabled offer, managed
-token, Pricer, Quoter or FeeConfig, a Token-2022 mint that is paused or has a current or
-scheduled transfer fee, a frozen vault account, or a setup the adapter or the program does
-not support. Only `Active` is quotable. `UnsupportedRoute` covers Prop AMM buys, NAV sells
-and offers with a Pricer other than ONyc's canonical one.
+token, Pricer, Quoter or FeeConfig, a Token-2022 mint that is paused, has a current or
+scheduled transfer fee or a transfer hook program, a frozen OnRe token account, or a setup
+the adapter or the program does not support. Only `Active` is quotable. `UnsupportedRoute`
+covers Prop AMM buys, NAV sells, offers with a Pricer other than ONyc's canonical one, and
+sells for an asset with more than ONyc's 9 decimals.
+
+A transfer hook extension without a program, as on USDG, is fine. With a program set, every
+swap would fail, because `take_offer` does not pass the hook's accounts.
+
+`VaultFrozen` covers every OnRe token account the route can go through: the source and
+destination vaults, the intermediary, the fee vault if there is a fee, the proceeds vault of
+a buy, the haircut vault of a sell, and the vaults the active BUFFER mints to. It is
+conservative where the amount decides: a swap that would move nothing through the frozen
+account still executes on chain, such as a buy that needs no refill or a second swap in the
+same second, before the BUFFER accrues.
 
 `classify_program_error` maps on-chain failures to an `ExpectedFailure`. For
 `StaleAccounts`, refresh the venue, check `status()` and rebuild the instruction.
 
-- The venue does not watch the user's token accounts, or those of OnRe's fee, proceeds,
-  haircut and intermediary vaults. If one of them is frozen, the swap still quotes and
-  then fails with the token program's error 17 (`AccountFrozen`), which is not an OnRe code.
-  A mint paused after the last refresh fails with 67 (`MintPaused`).
+- The venue does not watch the user's token accounts. If one is frozen, or an OnRe account
+  was frozen after the last refresh, the swap fails with the token program's error 17
+  (`AccountFrozen`), which is not an OnRe code. A mint paused after the last refresh fails
+  with 67 (`MintPaused`).
 - If OnRe moves ONyc's mint authority to a multisig, a swap built before the change fails
   with 6147 (`StaleAccounts`) until the venue refreshes, since the venue passes
   `mint_multisig` only once it is configured on chain. Steps 12 and 28 of OnRe's transition
@@ -175,12 +192,14 @@ passed, so OnRe's switch between them needs no change from you.
 
 | | Sell | Buy |
 |---|------|-----|
-| Transaction without a lookup table (limit 1,232 bytes) | about 1,430 bytes | about 1,300 to 1,400 bytes |
-| With every account except the user in a table | 359 bytes | 355 to 358 bytes |
-| Account locks (limit 64) | 40 | 36 to 39 |
-| Compute once the token accounts exist | 167,000 to 224,000 | 128,000 to 228,000 |
-| Compute when the swap creates them | 254,000 to 344,000 | 199,000 to 354,000 |
+| Transaction without a lookup table (limit 1,232 bytes) | 1,430 bytes or more | 1,300 bytes or more |
+| With every account except the user in a table | 358 to 361 bytes | 354 to 360 bytes |
+| Account locks (limit 64) | 39 to 42 | 35 to 41 |
+| Compute once the token accounts exist | 167,000 to 265,000 | 108,000 to 257,000 |
+| Compute when the swap creates them | 254,000 to 387,000 | 199,000 to 366,000 |
 
+The ranges cover setups with and without BUFFER fees, separate market stats and a mint
+multisig.
 The sizes include a compute limit instruction where a table is used, and only the swap
 where it is not. Compute varies with the mints, since it includes address derivations. Only
 the user's two token accounts change per user; the rest can be in one static table per route.
