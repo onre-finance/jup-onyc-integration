@@ -7,14 +7,18 @@ mod v6_common;
 
 use onre_titan::constants::*;
 use onre_titan::errors::{ModularFailure, OnreError};
-use onre_titan::trading_venue::SwapType;
+use onre_titan::trading_venue::{AccountsCache, SwapType};
 use onre_titan::v6::ModularStatus;
+use solana_account::Account;
 use solana_pubkey::Pubkey;
 use solana_sdk::message::Message;
 use solana_sdk::signer::Signer;
 
-use v5_common::pda;
+use v5_common::{pda, SnapshotCache};
 use v6_common::*;
+
+/// Compute limit the README recommends
+const RECOMMENDED_COMPUTE_UNITS: u64 = 500_000;
 
 /// Buys and sells of several sizes while pressure, cadence, epochs, daily price steps
 /// and BUFFER accrual all move.
@@ -579,4 +583,457 @@ fn legacy_and_modular_routes_run_side_by_side() {
         quote.expected_output
     );
     f.assert_exact(Side::Buy, 100 * USD);
+}
+
+/// Both directions through `custody`, with ONyc minted and burned, then with ONyc held
+/// in the same custody.
+fn assert_parity_with_custody(name: &str, custody: Pubkey, prepare: impl FnOnce(&mut V6)) {
+    let mut f = V6::new(Setup::default());
+    prepare(&mut f);
+    let (asset, onyc) = (f.asset, f.onyc());
+    f.fund(asset, custody, 20_000 * USD);
+    v5_common::create_token_account(&mut f.ctx.svm, &onyc, &custody, 5_000 * ONYC);
+    let mut venue = f.venue();
+    for onyc_vault in [None, Some(custody)] {
+        for side in [Side::Buy, Side::Sell] {
+            f.set_offer_custody(side, custody, onyc_vault);
+        }
+        // The new vault's keys are only listed once the changed offers were read.
+        if f.refresh(&mut venue).is_err() {
+            f.refresh(&mut venue)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+        for (side, amount) in [
+            (Side::Buy, 1_000 * USD),
+            (Side::Sell, 700 * ONYC),
+            (Side::Buy, 3_000 * USD),
+            (Side::Sell, 5_000 * ONYC),
+        ] {
+            f.refresh(&mut venue).unwrap();
+            let quote = venue.quote_at(f.request(side, amount), f.now()).unwrap();
+            assert_eq!(
+                f.assert_exact(side, amount),
+                quote.expected_output,
+                "{name} {side:?}"
+            );
+            f.advance(601);
+        }
+    }
+}
+
+#[test]
+fn redemption_authority_custody_is_exact() {
+    // A bare signing PDA: the program accepts it although no account exists.
+    let custody = pda(&[b"redemption_offer_vault_authority"]);
+    assert!(V6::new(Setup::default())
+        .ctx
+        .svm
+        .get_account(&custody)
+        .is_none());
+    assert_parity_with_custody("redemption authority", custody, |_| {});
+}
+
+#[test]
+fn configured_vault_custody_is_exact() {
+    assert_parity_with_custody("modular liquidity", vault(2, 1), |_| {});
+
+    // onre-sol `ConfigurableVaultKind`, in stored order.
+    for (kind, seed) in [
+        "offer_fee",
+        "management_fee",
+        "performance_fee",
+        "prop_amm_buy_fee",
+        "offer_proceeds",
+        "prop_amm_proceeds",
+        "permissionless_offer_fee",
+        "redemption_fee",
+        "prop_amm_sell_fee",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seed_bytes = seed.as_bytes();
+        let custody = pda(&[b"configurable_vault", seed_bytes]);
+        assert_parity_with_custody(seed, custody, |f| {
+            v5_common::create_configurable_vault(&mut f.ctx.svm, seed_bytes, kind as u8);
+        });
+    }
+}
+
+#[test]
+fn a_failed_refresh_leaves_no_direction_on_older_data() {
+    let mut f = V6::new(Setup::default());
+    let mut venue = f.venue();
+    let (input, output) = f.mints(Side::Sell);
+    let sell = f.request(Side::Sell, 100 * ONYC);
+    assert!(
+        venue
+            .quote_at(sell.clone(), f.now())
+            .unwrap()
+            .expected_output
+            > 0
+    );
+
+    // The cache lacks the buy offer's new FeeConfig, but it does have the kill switch.
+    f.create_fee_config(9, 6, 200, 0);
+    f.set_offer_fee(Side::Buy, 9);
+    f.set_kill_switch(true);
+    assert!(f.refresh(&mut venue).is_err());
+    assert!(venue.quote_at(f.request(Side::Buy, USD), f.now()).is_err());
+    // The sell offer loaded from this very refresh.
+    assert_eq!(
+        venue.status(&input, &output).unwrap(),
+        ModularStatus::KillSwitchActive
+    );
+    assert!(
+        venue
+            .quote_at(sell.clone(), f.now())
+            .unwrap()
+            .not_enough_liquidity
+    );
+
+    // Nothing could be read: neither direction may keep quoting.
+    f.set_kill_switch(false);
+    f.refresh(&mut venue).unwrap();
+    assert!(venue.initialized());
+    let empty = v5_common::SnapshotCache::from_svm(&f.ctx.svm, &[]);
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(venue.update_state(&empty))
+        .unwrap_err();
+    for side in [Side::Buy, Side::Sell] {
+        assert!(matches!(
+            venue.quote_at(f.request(side, USD), f.now()),
+            Err(OnreError::NotInitialized)
+        ));
+    }
+}
+
+#[test]
+fn first_time_users_get_exact_quotes_within_the_compute_limit() {
+    let mut most_compute = 0;
+    for asset_2022 in [false, true] {
+        for side in [Side::Buy, Side::Sell] {
+            let mut f = V6::new(Setup {
+                asset_2022,
+                ..Setup::default()
+            });
+            // The first swap ever: neither the user's output account nor any of the
+            // intermediary, fee, proceeds and haircut accounts exist.
+            let (input, output) = f.mints(side);
+            let user = f.ctx.user.pubkey();
+            let permissionless = pda(&[b"permissionless-1"]);
+            f.remove_token_account(user, output);
+            for (owner, mint) in [
+                (permissionless, input),
+                (permissionless, output),
+                (vault(0, 0), input),
+                (vault(1, 0), input),
+                (vault(4, 0), input),
+            ] {
+                f.remove_token_account(owner, mint);
+            }
+            let out = f.assert_exact(side, 1_000 * if output == f.onyc() { USD } else { ONYC });
+            assert_eq!(f.balance(user, output), out);
+            most_compute = most_compute.max(f.most_compute);
+        }
+    }
+    println!("first-time swaps: up to {most_compute} CU");
+    assert!(most_compute < RECOMMENDED_COMPUTE_UNITS);
+}
+
+#[test]
+fn a_lagging_local_clock_does_not_change_the_quote() {
+    // Without a BUFFER only the pressure epoch bounds the clock from below, with one
+    // its last accrual does too.
+    for buffer in [false, true] {
+        let mut f = V6::new(Setup {
+            buffer,
+            ..Setup::default()
+        });
+        f.set_cadence_u0_max(1_000);
+        for (side, amount) in [(Side::Buy, 10 * USD), (Side::Sell, 10 * ONYC)] {
+            // The first epoch started this very second, when the state was created. The
+            // cadence, which only exists inside an epoch, prices these small trades.
+            for _ in 0..5 {
+                f.assert_exact(side, amount);
+            }
+            let lagging = f
+                .venue()
+                .quote_at(f.request(side, amount), f.now() - 30)
+                .unwrap()
+                .expected_output;
+            assert_eq!(f.assert_exact(side, amount), lagging, "{side:?} {buffer}");
+        }
+    }
+}
+
+/// OnRe's InvalidTimestamp
+const INVALID_TIMESTAMP: u32 = 6_125;
+/// Token program error codes, not OnRe's
+const ACCOUNT_FROZEN: u32 = 17;
+const MINT_PAUSED: u32 = 67;
+
+#[test]
+fn a_paused_asset_is_not_quotable() {
+    let mut f = V6::new(Setup {
+        asset_2022: true,
+        ..Setup::default()
+    });
+    f.set_asset_paused(true);
+    for side in [Side::Buy, Side::Sell] {
+        let (input, output) = f.mints(side);
+        let ix = f.swap_ix(side, 10 * ONYC, 1);
+        assert_eq!(f.execute_raw(side, ix), Err(MINT_PAUSED));
+        assert!(f.quote(side, 10 * ONYC).not_enough_liquidity);
+        assert_eq!(
+            f.venue().status(&input, &output).unwrap(),
+            ModularStatus::TokenPaused
+        );
+    }
+    f.set_asset_paused(false);
+    f.assert_exact(Side::Buy, 100 * USD);
+    f.assert_exact(Side::Sell, 100 * ONYC);
+}
+
+#[test]
+fn a_frozen_vault_account_is_not_quotable() {
+    // Below its refill target, so every buy also deposits into the asset vault.
+    let mut f = V6::new(Setup {
+        liquidity: 10_000 * USD,
+        onyc_inventory: Some(5_000 * ONYC),
+        ..Setup::default()
+    });
+    let (asset, onyc) = (f.asset, f.onyc());
+    let inventory = vault(2, 1);
+    let assert_blocked = |f: &mut V6, side, amount| {
+        let (input, output) = f.mints(side);
+        let ix = f.swap_ix(side, amount, 1);
+        assert_eq!(f.execute_raw(side, ix), Err(ACCOUNT_FROZEN), "{side:?}");
+        assert_eq!(
+            f.venue().status(&input, &output).unwrap(),
+            ModularStatus::VaultFrozen
+        );
+        assert!(f.quote(side, amount).not_enough_liquidity);
+    };
+
+    f.set_frozen(liquidity_vault(), asset, true);
+    assert_blocked(&mut f, Side::Buy, 100 * USD);
+    assert_blocked(&mut f, Side::Sell, 100 * ONYC);
+    f.set_frozen(liquidity_vault(), asset, false);
+
+    f.set_frozen(inventory, onyc, true);
+    assert_blocked(&mut f, Side::Buy, 100 * USD);
+    f.set_frozen(inventory, onyc, false);
+
+    f.assert_exact(Side::Buy, 100 * USD);
+    f.assert_exact(Side::Sell, 100 * ONYC);
+}
+
+/// Serves each batch from the next snapshot, and the last one from then on, like a cache
+/// that changes while the venue refreshes.
+struct ChangingCache {
+    snapshots: Vec<SnapshotCache>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl AccountsCache for ChangingCache {
+    async fn get_account(&self, key: &Pubkey) -> Result<Option<Account>, OnreError> {
+        Ok(self.get_accounts(&[*key]).await?.remove(0))
+    }
+    async fn get_accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<Account>>, OnreError> {
+        let next = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.snapshots[next.min(self.snapshots.len() - 1)]
+            .get_accounts(keys)
+            .await
+    }
+}
+
+#[test]
+fn a_change_between_two_batches_is_not_missed() {
+    let mut f = V6::new(Setup::default());
+    let mut venue = f.venue();
+    let (input, output) = f.mints(Side::Buy);
+    let fee = |instance: u64| pda(&[b"fee_config", &instance.to_le_bytes()]);
+    let mut keys = venue.get_required_pubkeys_for_update();
+    keys.extend([fee(9), fee(10)]);
+
+    // First batch: a new FeeConfig on an enabled offer.
+    f.create_fee_config(9, 6, 200, 0);
+    f.create_fee_config(10, 6, 300, 0);
+    f.set_offer_fee(Side::Buy, 9);
+    let first = SnapshotCache::from_svm(&f.ctx.svm, &keys);
+    // Second batch: that offer was meanwhile disabled and changed once more.
+    f.set_offer_fee(Side::Buy, 10);
+    f.set_enabled("set_offer_config_enabled", f.offer(Side::Buy), false);
+    let second = SnapshotCache::from_svm(&f.ctx.svm, &keys);
+
+    let cache = ChangingCache {
+        snapshots: vec![first, second],
+        next: Default::default(),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(venue.update_state(&cache)).unwrap();
+    assert_eq!(
+        venue.status(&input, &output).unwrap(),
+        ModularStatus::OfferDisabled
+    );
+    assert!(
+        venue
+            .quote_at(f.request(Side::Buy, 100 * USD), f.now())
+            .unwrap()
+            .not_enough_liquidity
+    );
+    assert_eq!(
+        f.swap(Side::Buy, 100 * USD, 1),
+        Err(ModularFailure::ConfigurationDisabled)
+    );
+
+    // The rest of the last batch counts too.
+    f.set_enabled("set_offer_config_enabled", f.offer(Side::Buy), true);
+    f.refresh(&mut venue).unwrap();
+    let quote = venue
+        .quote_at(f.request(Side::Buy, 100 * USD), f.now())
+        .unwrap();
+    assert_eq!(f.assert_exact(Side::Buy, 100 * USD), quote.expected_output);
+
+    // An offer that keeps changing is not loaded from accounts it did not request.
+    let mut snapshots = vec![];
+    for fee in [9, 10, 9] {
+        f.set_offer_fee(Side::Buy, fee);
+        snapshots.push(SnapshotCache::from_svm(&f.ctx.svm, &keys));
+    }
+    let cache = ChangingCache {
+        snapshots,
+        next: Default::default(),
+    };
+    assert!(matches!(
+        runtime.block_on(venue.update_state(&cache)),
+        Err(OnreError::FailedToFetchMultipleAccounts)
+    ));
+    assert!(matches!(
+        venue.status(&input, &output),
+        Err(OnreError::NotInitialized)
+    ));
+    // The next refresh finds it settled.
+    runtime.block_on(venue.update_state(&cache)).unwrap();
+    f.assert_exact(Side::Buy, 100 * USD);
+}
+
+#[test]
+fn a_retired_transfer_fee_allows_routing_once_it_is_out_of_effect() {
+    let mut f = V6::new(Setup {
+        asset_2022: true,
+        ..Setup::default()
+    });
+    let assert_refused = |f: &V6| {
+        for side in [Side::Buy, Side::Sell] {
+            let (input, output) = f.mints(side);
+            assert_eq!(
+                f.venue().status(&input, &output).unwrap(),
+                ModularStatus::TransferFeeUnsupported
+            );
+        }
+    };
+    // Token-2022 applies a change two epochs later.
+    f.set_asset_transfer_fee(10);
+    f.advance_epochs(2);
+    assert_refused(&f);
+    f.set_asset_transfer_fee_and_maximum(0, 0);
+    f.advance_epochs(1);
+    // The old fee still applies, on chain as well.
+    assert_refused(&f);
+    assert_eq!(
+        f.swap(Side::Buy, 100 * USD, 1),
+        Err(ModularFailure::TransferFeeNotSupported)
+    );
+    f.advance_epochs(1);
+    f.assert_exact(Side::Buy, 100 * USD);
+    f.assert_exact(Side::Sell, 100 * ONYC);
+    // The program also rejects a zero rate with a nonzero maximum.
+    f.set_asset_transfer_fee_and_maximum(0, 1);
+    assert_refused(&f);
+    f.advance_epochs(2);
+    assert_refused(&f);
+    assert_eq!(
+        f.swap(Side::Buy, 100 * USD, 1),
+        Err(ModularFailure::TransferFeeNotSupported)
+    );
+}
+
+#[test]
+fn a_separate_pricer_is_exact_across_epoch_and_step_boundaries() {
+    const STEP: i64 = 5_000;
+    let mut f = V6::new(Setup::default());
+    // The pressure epoch and the canonical daily step both started in this second.
+    let start = f.now() as i64;
+    // Canonical: 1.05 at 10% a year in daily steps.
+    f.use_separate_pricer(1_300_000_000, 900_000, STEP as u64);
+    let both = |f: &mut V6| {
+        f.assert_exact(Side::Buy, 300 * USD);
+        f.assert_exact(Side::Sell, 900 * ONYC);
+        f.assert_exact(Side::Sell, 700 * ONYC);
+    };
+    both(&mut f);
+    // The offer Pricer's step, then the end of the epoch, then two epochs later.
+    for boundary in [STEP, DAY, 3 * DAY] {
+        f.advance(start + boundary - 1 - f.now() as i64);
+        both(&mut f);
+        let before = f.quote(Side::Sell, 900 * ONYC).expected_output;
+        f.advance(1);
+        assert_eq!(f.now() as i64, start + boundary);
+        let at = f.quote(Side::Sell, 900 * ONYC).expected_output;
+        assert_ne!(before, at, "{boundary}");
+        both(&mut f);
+    }
+
+    // BUFFER accrual, which counts against the mint cap, uses the canonical APR.
+    let supply = f.onyc_supply();
+    f.advance(3_600);
+    let accrual =
+        onre_pricing::modular::gross_buffer_accrual(supply, 200_000, 100_000, 3_600).unwrap();
+    f.set_mint_limits(0, accrual - 1);
+    assert!(f.quote(Side::Sell, 10 * ONYC).not_enough_liquidity);
+    assert_eq!(
+        f.swap(Side::Sell, 10 * ONYC, 1),
+        Err(ModularFailure::MintLimitExceeded)
+    );
+    f.set_mint_limits(0, accrual);
+    f.assert_exact(Side::Sell, 10 * ONYC);
+}
+
+#[test]
+fn a_disabled_canonical_pricer_is_reported_after_a_refresh() {
+    let mut f = V6::new(Setup::default());
+    f.use_separate_pricer(1_300_000_000, 900_000, 5_000);
+    f.set_enabled("set_pricer_enabled", f.pricer(), false);
+    for side in [Side::Buy, Side::Sell] {
+        // The error reads as stale accounts, but a rebuilt swap fails the same way.
+        assert_eq!(
+            f.swap(side, 100 * USD, 1),
+            Err(ModularFailure::StaleAccounts)
+        );
+        let (input, output) = f.mints(side);
+        assert_eq!(
+            f.venue().status(&input, &output).unwrap(),
+            ModularStatus::PricerDisabled
+        );
+        assert!(f.quote(side, 100 * USD).not_enough_liquidity);
+    }
+}
+
+#[test]
+fn a_time_before_the_buffer_baseline_is_quoted_at_the_baseline_but_not_executable() {
+    let mut f = V6::new(Setup::default());
+    f.advance(3_600);
+    f.assert_exact(Side::Buy, 100 * USD);
+    let at_baseline = f.quote(Side::Buy, 100 * USD).expected_output;
+    f.advance(-1);
+    assert_eq!(f.quote(Side::Buy, 100 * USD).expected_output, at_baseline);
+    let ix = f.swap_ix(Side::Buy, 100 * USD, 1);
+    assert_eq!(f.execute_raw(Side::Buy, ix), Err(INVALID_TIMESTAMP));
 }

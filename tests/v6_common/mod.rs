@@ -23,7 +23,7 @@ use spl_associated_token_account::{
     get_associated_token_address_with_program_id,
     instruction::create_associated_token_account_idempotent,
 };
-use spl_token_2022::extension::{transfer_fee, ExtensionType, StateWithExtensions};
+use spl_token_2022::extension::{pausable, transfer_fee, ExtensionType, StateWithExtensions};
 use spl_token_2022::instruction::AuthorityType;
 
 pub const ONYC: u64 = 1_000_000_000;
@@ -60,7 +60,7 @@ pub fn prop_amm_state() -> Pubkey {
 
 #[derive(Copy, Clone)]
 pub struct Setup {
-    /// USDG-like asset: Token-2022 with a zero transfer-fee extension
+    /// Token-2022 asset with a zero transfer fee, which can be paused
     pub asset_2022: bool,
     /// Asset balance of the shared liquidity vault
     pub liquidity: u64,
@@ -70,6 +70,8 @@ pub struct Setup {
     /// Buys pay out of, and sells deposit into, an ONyc vault instead of minting and
     /// burning
     pub onyc_inventory: Option<u64>,
+    /// Initialize the legacy BUFFER, as on mainnet
+    pub buffer: bool,
 }
 
 impl Default for Setup {
@@ -81,6 +83,7 @@ impl Default for Setup {
             hard_wall_target_bps: 1_000,
             wall_sensitivity: 20_000,
             onyc_inventory: None,
+            buffer: true,
         }
     }
 }
@@ -100,6 +103,8 @@ pub struct V6 {
     /// Largest transaction sent and its account count, with a lookup table
     pub largest_tx: (usize, usize),
     pub most_compute: u64,
+    /// The offers' Pricer; the canonical one unless a test selects another
+    offer_pricer: u64,
     setup: Setup,
 }
 
@@ -124,6 +129,7 @@ impl V6 {
             sell_offer: Pubkey::default(),
             largest_tx: (0, 0),
             most_compute: 0,
+            offer_pricer: 0,
             setup,
         };
         if setup.asset_2022 {
@@ -142,7 +148,9 @@ impl V6 {
         f.sell_offer = offer(onyc, asset);
 
         f.transfer_mint_authority();
-        f.initialize_legacy_buffer();
+        if setup.buffer {
+            f.initialize_legacy_buffer();
+        }
         f.register_onyc();
         f.create_components();
         f.create_offers();
@@ -194,6 +202,12 @@ impl V6 {
 
     pub fn now(&self) -> u64 {
         self.ctx.svm.get_sysvar::<Clock>().unix_timestamp as u64
+    }
+
+    pub fn advance_epochs(&mut self, epochs: u64) {
+        let mut clock = self.ctx.svm.get_sysvar::<Clock>();
+        clock.epoch += epochs;
+        self.ctx.svm.set_sysvar(&clock);
     }
 
     pub fn advance(&mut self, seconds: i64) {
@@ -261,6 +275,13 @@ impl V6 {
 
     /// Sends one instruction as the user and returns the output balance change.
     pub fn execute(&mut self, side: Side, ix: Instruction) -> Result<u64, ModularFailure> {
+        self.execute_raw(side, ix).map_err(|code| {
+            classify_modular_program_error(code).unwrap_or_else(|| panic!("unclassified {code}"))
+        })
+    }
+
+    /// `execute` with the raw custom error code, for errors of the token programs.
+    pub fn execute_raw(&mut self, side: Side, ix: Instruction) -> Result<u64, u32> {
         let output = self.mints(side).1;
         let user = self.ctx.user.pubkey();
         let before = self.balance(user, output);
@@ -269,13 +290,40 @@ impl V6 {
                 self.most_compute = self.most_compute.max(meta.compute_units_consumed);
                 Ok(self.balance(user, output) - before)
             }
-            Err(failure) => {
-                let code = custom_error_code(&failure);
-                Err(code
-                    .and_then(classify_modular_program_error)
-                    .unwrap_or_else(|| panic!("unclassified {code:?}: {:#?}", failure.meta.logs)))
-            }
+            Err(failure) => Err(custom_error_code(&failure)
+                .unwrap_or_else(|| panic!("{:?} {:#?}", failure.err, failure.meta.logs))),
         }
+    }
+
+    /// Removes `owner`'s token account, as if it had never been created.
+    pub fn remove_token_account(&mut self, owner: Pubkey, mint: Pubkey) {
+        let key = self.ata(owner, mint);
+        self.ctx.svm.set_account(key, Account::default()).unwrap();
+    }
+
+    /// Freezes or thaws `owner`'s SPL token account. The boss is freeze authority.
+    pub fn set_frozen(&mut self, owner: Pubkey, mint: Pubkey, frozen: bool) {
+        let build = if frozen {
+            spl_token_2022::instruction::freeze_account
+        } else {
+            spl_token_2022::instruction::thaw_account
+        };
+        let program = self.program_of(mint);
+        let boss = self.ctx.payer.pubkey();
+        let ix = build(&program, &self.ata(owner, mint), &mint, &boss, &[]).unwrap();
+        self.send_admin(&[ix], "freeze or thaw");
+    }
+
+    /// Pauses or resumes the Token-2022 asset.
+    pub fn set_asset_paused(&mut self, paused: bool) {
+        let build = if paused {
+            pausable::instruction::pause
+        } else {
+            pausable::instruction::resume
+        };
+        let boss = self.ctx.payer.pubkey();
+        let ix = build(&TOKEN_22_PROGRAM, &self.asset, &boss, &[]).unwrap();
+        self.send_admin(&[ix], "pause or resume");
     }
 
     pub fn swap(&mut self, side: Side, amount: u64, min: u64) -> Result<u64, ModularFailure> {
@@ -420,7 +468,11 @@ impl V6 {
         pda(&[b"managed_token", self.onyc().as_ref()])
     }
     pub fn pricer(&self) -> Pubkey {
-        pda(&[b"pricer", self.onyc().as_ref(), &[0], &[0; 8]])
+        self.pricer_instance(0)
+    }
+    fn pricer_instance(&self, instance: u64) -> Pubkey {
+        let onyc = self.onyc();
+        pda(&[b"pricer", onyc.as_ref(), &[0], &instance.to_le_bytes()])
     }
     pub fn supply_exclusions(&self) -> Pubkey {
         pda(&[b"supply_exclusions", self.onyc().as_ref()])
@@ -454,6 +506,7 @@ impl V6 {
         let boss = self.ctx.payer.pubkey();
         let len = ExtensionType::try_calculate_account_len::<spl_token_2022::state::Mint>(&[
             ExtensionType::TransferFeeConfig,
+            ExtensionType::Pausable,
         ])
         .unwrap();
         self.ctx
@@ -481,6 +534,7 @@ impl V6 {
                 0,
             )
             .unwrap(),
+            pausable::instruction::initialize(&TOKEN_22_PROGRAM, &self.asset, &boss).unwrap(),
             spl_token_2022::instruction::initialize_mint2(
                 &TOKEN_22_PROGRAM,
                 &self.asset,
@@ -495,13 +549,17 @@ impl V6 {
 
     /// Schedules a transfer fee on the Token-2022 asset.
     pub fn set_asset_transfer_fee(&mut self, bps: u16) {
+        self.set_asset_transfer_fee_and_maximum(bps, 1_000);
+    }
+
+    pub fn set_asset_transfer_fee_and_maximum(&mut self, bps: u16, maximum: u64) {
         let ix = transfer_fee::instruction::set_transfer_fee(
             &TOKEN_22_PROGRAM,
             &self.asset,
             &self.ctx.payer.pubkey(),
             &[],
             bps,
-            1_000,
+            maximum,
         )
         .unwrap();
         self.send_admin(&[ix], "set_transfer_fee");
@@ -661,15 +719,24 @@ impl V6 {
     /// Pricer, quoter, pressure, fee, proceeds and custody references of an offer.
     fn component_accounts(&self, side: Side, fee_instance: u64) -> Vec<AccountMeta> {
         let inventory = self.setup.onyc_inventory.map(|_| vault(LIQUIDITY, 1));
-        let shared = Some(liquidity_vault());
+        self.components_with_custody(side, fee_instance, liquidity_vault(), inventory)
+    }
+
+    fn components_with_custody(
+        &self,
+        side: Side,
+        fee_instance: u64,
+        asset_vault: Pubkey,
+        onyc_vault: Option<Pubkey>,
+    ) -> Vec<AccountMeta> {
         let (source, destination) = match side {
-            Side::Buy => (inventory, shared),
-            Side::Sell => (shared, inventory),
+            Side::Buy => (onyc_vault, Some(asset_vault)),
+            Side::Sell => (Some(asset_vault), onyc_vault),
         };
         let haircut = matches!(side, Side::Sell) && destination.is_none();
         let optional = |key: Option<Pubkey>| r(key.unwrap_or(ONRE_PROGRAM_ID));
         vec![
-            r(self.pricer()),
+            r(self.pricer_instance(self.offer_pricer)),
             r(quoter()),
             r(prop_amm_state()),
             r(fee_config(fee_instance)),
@@ -709,6 +776,38 @@ impl V6 {
     pub fn set_offer_fee(&mut self, side: Side, fee_instance: u64) {
         let mut accounts = vec![w(self.offer(side))];
         accounts.extend(self.component_accounts(side, fee_instance));
+        let accounts = self.signed_by_boss(accounts);
+        self.admin("update_offer_config", &[], accounts);
+    }
+
+    /// Points both offers at a new Pricer starting now, separate from the canonical one.
+    pub fn use_separate_pricer(&mut self, price: u64, apr: u64, step: u64) {
+        self.offer_pricer = 3;
+        let pricer = self.pricer_instance(3);
+        let mut args = 3u64.to_le_bytes().to_vec();
+        args.push(0); // USD
+        let accounts = self.paid_by_boss(vec![r(self.managed_token()), w(pricer)]);
+        self.admin("create_pricer", &args, accounts);
+        let now = self.now();
+        let vector = [now, now, price, apr, step];
+        let args: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let accounts = self.signed_by_boss(vec![w(pricer)]);
+        self.admin("add_pricer_vector", &args, accounts);
+        for side in [Side::Buy, Side::Sell] {
+            self.set_offer_fee(side, side as u64);
+        }
+    }
+
+    /// OnRe replaces an offer's custody: `asset_vault` is a buy's destination and a
+    /// sell's source, `onyc_vault` the opposite role.
+    pub fn set_offer_custody(
+        &mut self,
+        side: Side,
+        asset_vault: Pubkey,
+        onyc_vault: Option<Pubkey>,
+    ) {
+        let mut accounts = vec![w(self.offer(side))];
+        accounts.extend(self.components_with_custody(side, side as u64, asset_vault, onyc_vault));
         let accounts = self.signed_by_boss(accounts);
         self.admin("update_offer_config", &[], accounts);
     }
