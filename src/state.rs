@@ -97,6 +97,9 @@ pub struct State {
     pub redemption_admin: Pubkey,
     pub max_mint_amount: u64,
     pub main_offer: Pubkey,
+    /// Whether ONyc accrues its per-mint BUFFER instead of the legacy singleton. Set
+    /// once by the program V6 switch; always false on v5, where the byte is reserved.
+    pub onyc_per_mint_buffer_active: bool,
 }
 
 /// Serialized size of the v5 State payload (without the 8-byte discriminator).
@@ -132,6 +135,7 @@ impl State {
             redemption_admin: read_pubkey(state_data, 810),
             max_mint_amount: read_u64(state_data, 842),
             main_offer: read_pubkey(state_data, 850),
+            onyc_per_mint_buffer_active: state_data[882] != 0,
         })
     }
 
@@ -249,6 +253,15 @@ mod tests {
         assert_eq!(state.max_supply, 42);
         assert_eq!(state.redemption_admin, redemption_admin);
         assert_eq!(state.main_offer, main_offer);
+    }
+
+    #[test]
+    fn test_state_load_reads_v6_buffer_switch() {
+        let key = Pubkey::default();
+        let mut data = state_account_data(key, false, key, 0, key, key);
+        assert!(!State::load(&data).unwrap().onyc_per_mint_buffer_active);
+        data[8 + 882] = 1;
+        assert!(State::load(&data).unwrap().onyc_per_mint_buffer_active);
     }
 
     #[test]

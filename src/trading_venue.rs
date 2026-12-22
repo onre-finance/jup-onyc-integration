@@ -39,7 +39,7 @@ pub struct QuoteRequest {
 }
 
 impl QuoteRequest {
-    fn to_zero_result(&self, not_enough_liquidity: bool) -> QuoteResult {
+    pub(crate) fn to_zero_result(&self, not_enough_liquidity: bool) -> QuoteResult {
         QuoteResult {
             input_mint: self.input_mint,
             output_mint: self.output_mint,

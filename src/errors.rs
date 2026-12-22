@@ -109,6 +109,72 @@ pub fn classify_program_error(code: u32) -> Option<ExpectedFailure> {
     }
 }
 
+/// Why the program V6 `take_offer` rejected a router swap.
+///
+/// Integrators should not retry the same transaction for any of these: each needs
+/// refreshed accounts, a new quote, or a change on OnRe's side.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ModularFailure {
+    /// 6024: global kill switch is on. Stop routing.
+    KillSwitchActivated,
+    /// 6138: the offer, managed token, Pricer, Quoter or FeeConfig is disabled. Stop
+    /// routing until a refresh reports the offer active again.
+    ConfigurationDisabled,
+    /// 6025, 6043, 6144, 6170: the offer no longer serves permissionless instant swaps.
+    PermissionlessNotAllowed,
+    /// 6090: the program cannot mint the managed token.
+    ProgramNotMintAuthority,
+    /// 6041: no pricing vector is active.
+    NoActiveVector,
+    /// 6161: OnRe has not set ONyc's supply exclusions.
+    SupplyExclusionsRequired,
+    /// 6003: a mint charges a Token-2022 transfer fee.
+    TransferFeeNotSupported,
+    /// 6126: the output fell below `minimum_amount_out`. Requote.
+    MinimumOutNotMet,
+    /// 6007: the transaction landed after `deadline`. Requote.
+    Expired,
+    /// 6095: the trade exceeds the liquidity vault's balance.
+    InsufficientLiquidity,
+    /// 6111: the trade is too small to pay out, or its haircut reached 100%.
+    AmountNotTradable,
+    /// 6001, 6002: the managed token's supply or per-mint cap.
+    MintLimitExceeded,
+    /// The accounts no longer match the on-chain configuration. Refresh the venue and
+    /// rebuild the instruction.
+    StaleAccounts,
+}
+
+/// Maps a program V6 `take_offer` custom error code. Returns `None` for codes that
+/// should be treated as generic failures.
+///
+/// Separate from [`classify_program_error`], which keeps its v5 meaning.
+pub fn classify_modular_program_error(code: u32) -> Option<ModularFailure> {
+    Some(match code {
+        6024 => ModularFailure::KillSwitchActivated,
+        6138 => ModularFailure::ConfigurationDisabled,
+        6025 | 6043 | 6144 | 6170 => ModularFailure::PermissionlessNotAllowed,
+        6090 => ModularFailure::ProgramNotMintAuthority,
+        6041 => ModularFailure::NoActiveVector,
+        6161 => ModularFailure::SupplyExclusionsRequired,
+        6003 => ModularFailure::TransferFeeNotSupported,
+        6126 => ModularFailure::MinimumOutNotMet,
+        6007 => ModularFailure::Expired,
+        6095 => ModularFailure::InsufficientLiquidity,
+        6111 => ModularFailure::AmountNotTradable,
+        6001 | 6002 => ModularFailure::MintLimitExceeded,
+        // InvalidFee (replaced FeeConfig), InvalidMarketStatsPda, InvalidConfigurableVault
+        // and its token account, IncompatiblePricer, IncompatibleQuoter,
+        // LiquidityVaultRequired, MintMultisigRequired, InvalidMintMultisig,
+        // LegacyBufferAccountsRequired, HaircutVaultRequired, UnexpectedHaircutVault
+        6018 | 6026 | 6118 | 6123 | 6140 | 6141 | 6143 | 6147 | 6149 | 6154 | 6155 | 6156 => {
+            ModularFailure::StaleAccounts
+        }
+        _ => return None,
+    })
+}
+
 impl From<onre_pricing::PricingError> for OnreError {
     fn from(e: onre_pricing::PricingError) -> Self {
         match e {
@@ -150,6 +216,21 @@ mod tests {
             Some(ExpectedFailure::PermissionlessNotAllowed)
         );
         assert_eq!(classify_program_error(1), None);
+    }
+
+    #[test]
+    fn test_classifies_v6_error_codes_without_changing_v5() {
+        for (code, expected) in [
+            (6024, ModularFailure::KillSwitchActivated),
+            (6138, ModularFailure::ConfigurationDisabled),
+            (6126, ModularFailure::MinimumOutNotMet),
+            (6095, ModularFailure::InsufficientLiquidity),
+            (6141, ModularFailure::StaleAccounts),
+        ] {
+            assert_eq!(classify_modular_program_error(code), Some(expected));
+        }
+        assert_eq!(classify_modular_program_error(1), None);
+        assert_eq!(classify_program_error(6138), None);
     }
 
     #[test]

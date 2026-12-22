@@ -51,5 +51,30 @@ pub const CIRCULATING_SUPPLY_EXCLUDED_BALANCE_ACCOUNT_DISCRIMINATOR: [u8; 8] =
 // Instruction discriminator for take_offer_permissionless
 pub const TAKE_OFFER_PERMISSIONLESS_DISCRIMINATOR: [u8; 8] = [37, 190, 224, 77, 197, 39, 203, 230];
 
+// Program V6 (modular) PDA seeds, from onre-sol `model/seeds.rs`
+pub const SEED_MANAGED_TOKEN: &[u8] = b"managed_token";
+pub const SEED_PRICER: &[u8] = b"pricer";
+pub const SEED_OFFER_CONFIG: &[u8] = b"offer_config";
+pub const SEED_SUPPLY_EXCLUSIONS: &[u8] = b"supply_exclusions";
+pub const SEED_BUFFER: &[u8] = b"buffer";
+pub const SEED_BUFFER_RESERVE: &[u8] = b"buffer_reserve";
+pub const SEED_BUFFER_MANAGEMENT: &[u8] = b"buffer_management";
+pub const SEED_BUFFER_PERFORMANCE: &[u8] = b"buffer_performance";
+
+// Program V6 discriminators (from target/idl/onreapp.json)
+pub const TAKE_OFFER_DISCRIMINATOR: [u8; 8] = [128, 156, 242, 207, 237, 192, 103, 240];
+pub const OFFER_CONFIG_ACCOUNT_DISCRIMINATOR: [u8; 8] = [184, 81, 210, 46, 31, 211, 13, 43];
+pub const MANAGED_TOKEN_CONFIG_ACCOUNT_DISCRIMINATOR: [u8; 8] =
+    [69, 248, 126, 154, 69, 201, 254, 127];
+pub const PRICER_ACCOUNT_DISCRIMINATOR: [u8; 8] = [19, 0, 203, 84, 178, 104, 10, 160];
+pub const QUOTER_ACCOUNT_DISCRIMINATOR: [u8; 8] = [210, 248, 33, 55, 31, 128, 211, 20];
+pub const FEE_CONFIG_ACCOUNT_DISCRIMINATOR: [u8; 8] = [143, 52, 146, 187, 219, 123, 76, 155];
+pub const VAULT_CONFIG_ACCOUNT_DISCRIMINATOR: [u8; 8] = [99, 86, 43, 216, 184, 102, 119, 77];
+pub const PROP_AMM_STATE_ACCOUNT_DISCRIMINATOR: [u8; 8] = [199, 83, 38, 74, 186, 240, 58, 139];
+pub const SUPPLY_EXCLUSIONS_ACCOUNT_DISCRIMINATOR: [u8; 8] = [66, 169, 63, 254, 229, 135, 85, 27];
+pub const BUFFER_STATE_ACCOUNT_DISCRIMINATOR: [u8; 8] = [90, 178, 221, 223, 231, 223, 64, 105];
+pub const MANAGED_BUFFER_STATE_ACCOUNT_DISCRIMINATOR: [u8; 8] =
+    [160, 43, 104, 10, 81, 38, 108, 208];
+
 pub const OPEN_SWAP_BUY_DISCRIMINATOR: [u8; 8] = [143, 202, 194, 184, 129, 189, 219, 139];
 pub const OPEN_SWAP_SELL_DISCRIMINATOR: [u8; 8] = [93, 206, 188, 72, 45, 138, 181, 71];
