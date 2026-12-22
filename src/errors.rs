@@ -18,9 +18,6 @@ pub enum OnreError {
     #[error("Invalid mint: {0}")]
     InvalidMint(Pubkey),
 
-    #[error("State account data is missing")]
-    StateMissing,
-
     #[error("No active pricing vector")]
     NoActiveVector,
 
@@ -42,14 +39,8 @@ pub enum OnreError {
     #[error("Exact Out swap type is not supported")]
     ExactOutNotSupported,
 
-    #[error("Token info does not extend to index {0}")]
-    TokenInfoIndexError(usize),
-
     #[error("Failed to get system time")]
     TimeError,
-
-    #[error("Kill switch is activated")]
-    KillSwitchActivated,
 
     #[error("Venue not initialized - call update_state first")]
     NotInitialized,
@@ -67,46 +58,8 @@ pub enum OnreError {
     #[error("Invalid PDA: expected {expected}, got {actual}")]
     InvalidPda { expected: Pubkey, actual: Pubkey },
 
-    #[error("Invalid quote return-data program: expected {expected}, got {actual}")]
-    InvalidQuoteProgram { expected: Pubkey, actual: Pubkey },
-
-    #[error("Invalid quote return-data length: expected {expected}, got {actual}")]
-    InvalidQuoteLength { expected: usize, actual: usize },
-
-    #[error("Quote does not match the requested offer, mints, or input amount")]
-    QuoteMismatch,
-
     #[error("A positive input quote must have a non-zero minimum output")]
     InvalidMinimumOut,
-}
-
-/// Expected on-chain failure states of the v5 program.
-///
-/// These are deliberate protocol controls, not transient errors: integrators
-/// should surface them as explicit venue/offer states and stop routing,
-/// rather than retrying.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum ExpectedFailure {
-    /// Error 6024: global kill switch is on
-    KillSwitchActivated,
-    /// Error 6025: offer does not allow permissionless takes
-    PermissionlessNotAllowed,
-    /// Error 6112: the offer is disabled (`require_enabled`)
-    OfferDisabled,
-    /// Error 6113: the redemption offer is disabled
-    RedemptionOfferDisabled,
-}
-
-/// Maps a v5 program custom error code to an expected, integrator-visible
-/// state. Returns `None` for codes that should be treated as generic failures.
-pub fn classify_program_error(code: u32) -> Option<ExpectedFailure> {
-    match code {
-        6024 => Some(ExpectedFailure::KillSwitchActivated),
-        6025 => Some(ExpectedFailure::PermissionlessNotAllowed),
-        6112 => Some(ExpectedFailure::OfferDisabled),
-        6113 => Some(ExpectedFailure::RedemptionOfferDisabled),
-        _ => None,
-    }
 }
 
 /// Why the program V6 `take_offer` rejected a router swap.
@@ -149,8 +102,6 @@ pub enum ModularFailure {
 
 /// Maps a program V6 `take_offer` custom error code. Returns `None` for codes that
 /// should be treated as generic failures.
-///
-/// Separate from [`classify_program_error`], which keeps its v5 meaning.
 pub fn classify_modular_program_error(code: u32) -> Option<ModularFailure> {
     Some(match code {
         6024 => ModularFailure::KillSwitchActivated,
@@ -199,28 +150,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_classifies_v5_emergency_error_codes() {
-        assert_eq!(
-            classify_program_error(6024),
-            Some(ExpectedFailure::KillSwitchActivated)
-        );
-        assert_eq!(
-            classify_program_error(6112),
-            Some(ExpectedFailure::OfferDisabled)
-        );
-        assert_eq!(
-            classify_program_error(6113),
-            Some(ExpectedFailure::RedemptionOfferDisabled)
-        );
-        assert_eq!(
-            classify_program_error(6025),
-            Some(ExpectedFailure::PermissionlessNotAllowed)
-        );
-        assert_eq!(classify_program_error(1), None);
-    }
-
-    #[test]
-    fn test_classifies_v6_error_codes_without_changing_v5() {
+    fn test_classifies_v6_error_codes() {
         for (code, expected) in [
             (6024, ModularFailure::KillSwitchActivated),
             (6138, ModularFailure::ConfigurationDisabled),
@@ -231,7 +161,6 @@ mod tests {
             assert_eq!(classify_modular_program_error(code), Some(expected));
         }
         assert_eq!(classify_modular_program_error(1), None);
-        assert_eq!(classify_program_error(6138), None);
     }
 
     #[test]

@@ -1,8 +1,6 @@
 //! Program V6 `take_offer` through `OnreV6Venue`, against the locally built onre-sol
-//! program (see `v5_integration.rs` for how the binary is found).
+//! program.
 
-#[allow(dead_code)]
-mod v5_common;
 mod v6_common;
 
 use onre_titan::constants::*;
@@ -14,7 +12,6 @@ use solana_pubkey::Pubkey;
 use solana_sdk::message::Message;
 use solana_sdk::signer::Signer;
 
-use v5_common::{pda, SnapshotCache};
 use v6_common::*;
 
 /// Compute limit the README recommends
@@ -554,37 +551,6 @@ fn requests_and_offers_are_validated() {
     assert!(f.venue().add_offer(&f.buy_offer, &account).is_err());
 }
 
-#[test]
-fn legacy_and_modular_routes_run_side_by_side() {
-    use solana_account::Account;
-    let mut f = V6::new(Setup::default());
-    f.ctx.setup_sell_side_defaults();
-    let key = pda(&[b"configurable_vault", b"prop_amm_proceeds"]);
-    assert!(f
-        .ctx
-        .svm
-        .get_account(&key)
-        .is_none_or(|a: Account| a.data.is_empty()));
-    v5_common::create_configurable_vault(&mut f.ctx.svm, SEED_PROP_AMM_PROCEEDS_VAULT, 5);
-    v5_common::create_configurable_vault(&mut f.ctx.svm, SEED_PROP_AMM_BUY_FEE_VAULT, 3);
-
-    f.assert_exact(Side::Buy, 100 * USD);
-    let v5 = f.ctx.load_venue();
-    let request = f.request(Side::Buy, 100 * USD);
-    let quote = v5.quote(request.clone()).unwrap();
-    let user = f.ctx.user.insecure_clone();
-    let before = f.balance(user.pubkey(), f.onyc());
-    let ix = v5
-        .generate_swap_instruction_v2(request, user.pubkey())
-        .unwrap();
-    f.ctx.send_ixs(&[ix], &[&user]).expect("open_swap_buy");
-    assert_eq!(
-        f.balance(user.pubkey(), f.onyc()) - before,
-        quote.expected_output
-    );
-    f.assert_exact(Side::Buy, 100 * USD);
-}
-
 /// Both directions through `custody`, with ONyc minted and burned, then with ONyc held
 /// in the same custody.
 fn assert_parity_with_custody(name: &str, custody: Pubkey, prepare: impl FnOnce(&mut V6)) {
@@ -592,7 +558,7 @@ fn assert_parity_with_custody(name: &str, custody: Pubkey, prepare: impl FnOnce(
     prepare(&mut f);
     let (asset, onyc) = (f.asset, f.onyc());
     f.fund(asset, custody, 20_000 * USD);
-    v5_common::create_token_account(&mut f.ctx.svm, &onyc, &custody, 5_000 * ONYC);
+    create_token_account(&mut f.ctx.svm, &onyc, &custody, 5_000 * ONYC);
     let mut venue = f.venue();
     for onyc_vault in [None, Some(custody)] {
         for side in [Side::Buy, Side::Sell] {
@@ -655,7 +621,7 @@ fn configured_vault_custody_is_exact() {
         let seed_bytes = seed.as_bytes();
         let custody = pda(&[b"configurable_vault", seed_bytes]);
         assert_parity_with_custody(seed, custody, |f| {
-            v5_common::create_configurable_vault(&mut f.ctx.svm, seed_bytes, kind as u8);
+            create_configurable_vault(&mut f.ctx.svm, seed_bytes, kind as u8);
         });
     }
 }
@@ -696,7 +662,7 @@ fn a_failed_refresh_leaves_no_direction_on_older_data() {
     f.set_kill_switch(false);
     f.refresh(&mut venue).unwrap();
     assert!(venue.initialized());
-    let empty = v5_common::SnapshotCache::from_svm(&f.ctx.svm, &[]);
+    let empty = SnapshotCache::from_svm(&f.ctx.svm, &[]);
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()

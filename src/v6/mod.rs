@@ -1,5 +1,4 @@
-//! Program V6 modular offers (`take_offer`), next to the v5 path in
-//! [`crate::trading_venue`].
+//! Program V6 modular offers (`take_offer`).
 //!
 //! Each direction of the pair is its own on-chain `OfferConfig`, whose address OnRe
 //! provides. [`OnreV6Venue`] combines the two, quotes them off chain and builds the

@@ -13,9 +13,7 @@ use solana_pubkey::Pubkey;
 /// ONyc trading through program V6 `take_offer`.
 ///
 /// Create it from one OfferConfig and [`add_offer`](Self::add_offer) the reverse one.
-/// OnRe chooses the instance IDs, so the two addresses are configuration. Runs next to
-/// [`OnreVenue`](crate::OnreVenue): the two systems have separate pressure, and separate
-/// liquidity unless OnRe selects a legacy vault as custody.
+/// OnRe chooses the instance IDs, so the two addresses are configuration.
 #[derive(Clone, Debug)]
 pub struct OnreV6Venue {
     offers: Vec<ModularOffer>,

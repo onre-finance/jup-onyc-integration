@@ -28,7 +28,7 @@ pub(super) type AccountMap = HashMap<Pubkey, Account>;
 #[non_exhaustive]
 pub enum ModularStatus {
     Active,
-    /// Global kill switch (`State.is_killed`), shared with v5
+    /// Global kill switch (`State.is_killed`)
     KillSwitchActive,
     OfferDisabled,
     ManagedTokenDisabled,

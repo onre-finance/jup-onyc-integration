@@ -1,10 +1,11 @@
 //! LiteSVM harness for the program V6 modular offers.
 //!
-//! Starts from the v5 fixture and applies OnRe's transition steps
+//! Starts from the legacy state in `program` and applies OnRe's transition steps
 //! (onre-sol `docs/MODULAR_TRANSITION_CHECKLIST.md`) with the program's own admin
 //! instructions, so legacy and modular state coexist as they will on mainnet. The
 //! instruction under test always comes from `onre_titan`.
-use crate::v5_common::*;
+mod program;
+pub use program::*;
 
 use litesvm::types::{FailedTransactionMetadata, TransactionMetadata};
 use onre_titan::constants::*;
@@ -128,7 +129,7 @@ pub struct V6 {
 impl V6 {
     /// NAV starts at 1.05 and grows 10% a year in daily steps; TVL is about 106,000 USD.
     pub fn new(setup: Setup) -> Self {
-        let mut ctx = setup_mint_offer_with_pricing(0, 0, 1_050_000_000, 100_000);
+        let mut ctx = setup_mint_offer_with_pricing(1_050_000_000, 100_000);
         let boss = ctx.payer.insecure_clone();
         ctx.svm
             .airdrop(&boss.pubkey(), 1_000 * INITIAL_LAMPORTS)
@@ -609,7 +610,7 @@ impl V6 {
         self.admin("transfer_mint_authority_to_program", &[], accounts);
     }
 
-    /// The live v5 BUFFER, accruing 10 points above NAV growth.
+    /// The live legacy BUFFER, accruing 10 points above NAV growth.
     fn initialize_legacy_buffer(&mut self) {
         let onyc = self.onyc();
         let vaults = self.legacy_buffer_vaults();
